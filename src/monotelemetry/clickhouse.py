@@ -1,0 +1,26 @@
+from clickhouse_connect.driver.client import Client
+
+from ._database import BatchSink, validate_table
+
+
+class ClickHouseSink(BatchSink):
+    def __init__(self, client: Client, table: str = "events"):
+        self._client = client
+        table = validate_table(table, max_parts=2)
+        self._table = ".".join(f"`{part}`" for part in table.split("."))
+        super().__init__()
+
+    def _write(self, rows: list[str]) -> None:
+        self._client.raw_insert(
+            self._table,
+            column_names=("time", "name", "source", "context", "body"),
+            insert_block="\n".join(rows),
+            fmt="JSONEachRow",
+            settings={
+                "async_insert": 0,
+                "wait_end_of_query": 1,
+                "date_time_input_format": "best_effort",
+                "date_time_overflow_behavior": "throw",
+                "input_format_json_read_objects_as_strings": 1,
+            },
+        )

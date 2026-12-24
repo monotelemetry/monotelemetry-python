@@ -323,13 +323,15 @@ def test_otlp_correlates_only_with_an_active_valid_span():
             mtel.event("comment.posted")
         with use_span(NonRecordingSpan(invalid)):
             mtel.event("comment.hidden")
+        with use_span(NonRecordingSpan(None)):
+            mtel.event("comment.deleted")
         mtel.event("comment.restored")
 
-    active, invalid_record, untraced = records
+    active, invalid_record, missing_context, untraced = records
     assert active.trace_id.hex() == "0123456789abcdef0123456789abcdef"
     assert active.span_id.hex() == "0123456789abcdef"
     assert active.flags == 3
-    for record in (invalid_record, untraced):
+    for record in (invalid_record, missing_context, untraced):
         assert not {"trace_id", "span_id", "flags"} & {
             field.name for field, _ in record.ListFields()
         }
@@ -375,7 +377,7 @@ def test_python_logging_and_loguru_to_otlp():
         handler.close()
     assert [r.event_name for r in records] == [
         "comment.hidden",
-        "log.record",
+        "log",
         "comment.created",
         "comment.read",
     ]
@@ -397,7 +399,7 @@ def test_python_logging_and_loguru_to_otlp():
             assert "level" not in body
             assert body["attempt"].int_value == 2
             assert body["event_name"].string_value == "comment.hidden"
-        elif record.event_name == "log.record":
+        elif record.event_name == "log":
             assert record.body.string_value == "Restored"
             assert record.severity_text == "INFO"
             assert record.severity_number == 9
@@ -476,9 +478,9 @@ def test_buffered_logging_preserves_native_levels_and_user_fields():
         filtered = deepcopy(events[0])
         filtered["body"].clear()
         sink(filtered)
-    assert not {"severity_number", "severity_text", "body"} & {
-        field.name for field, _ in records.pop().ListFields()
-    }
+    empty = records.pop()
+    assert not empty.severity_number and not empty.severity_text
+    assert empty.body.WhichOneof("value") is None
     assert len(records) == len(events)
     for level, event, record in zip(levels, json.loads(json.dumps(events)), records, strict=True):
         assert set(event) == {"time", "name", "source", "context", "body"}
@@ -500,7 +502,7 @@ def test_buffered_logging_preserves_native_levels_and_user_fields():
         assert body["levelno"].int_value == level
 
 
-def test_log_origin_and_application_ids_survive_identical_event_fields():
+def test_explicit_logs_native_logs_and_span_logs_share_the_same_projection():
     provider = TracerProvider()
     provider.add_span_processor(SpanEventProcessor())
     tracer = provider.get_tracer("comments.backend")
@@ -518,39 +520,40 @@ def test_log_origin_and_application_ids_survive_identical_event_fields():
             mtel.scope(**local),
             capture_logger("comments.backend", handler) as logger,
         ):
-            with tracer.start_as_current_span("log.record", attributes=payload) as span:
-                mtel.event("log.record", **payload)
+            with tracer.start_as_current_span("log", attributes=payload) as span:
+                mtel.event("log", **payload)
                 logger.warning("Saved", extra={"level": "editor"})
-                span.add_event("log.record", payload)
+                span.add_event("log", payload)
+                mtel.event("log.record", **payload)
             assert mtel.context() == local
     finally:
         provider.shutdown()
+    records.sort(key=lambda r: r.time_unix_nano)
     assert [record.event_name for record in records] == [
         "span.started",
-        "log.record",
-        "log.record",
+        "log",
+        "log",
+        "log",
         "log.record",
         "span.ended",
     ]
     identity = span.get_span_context()
-    for i, record in enumerate(records):
+    for record in records:
         assert record.trace_id.hex() == f"{identity.trace_id:032x}"
         assert record.span_id.hex() == f"{identity.span_id:016x}"
         attrs = {item.key: item.value for item in record.attributes}
         assert {k: v.string_value for k, v in fields(attrs["mtel.context"]).items()} == local
-        if record.event_name == "log.record":
+        if record.event_name == "log":
             body = fields(attrs["mtel.body"])
             assert {
                 k: v.int_value if k == "levelno" else v.string_value for k, v in body.items()
             } == payload
-        if i == 2:
             assert record.severity_number == 13
             assert record.severity_text == "WARNING"
             assert record.body.string_value == "Saved"
         else:
-            assert not {"severity_number", "severity_text", "body"} & {
-                field.name for field, _ in record.ListFields()
-            }
+            assert not record.severity_number and not record.severity_text
+            assert record.body.WhichOneof("value") is None
 
 
 def test_otel_recording_spans_and_explicit_events_to_otlp():
@@ -640,7 +643,7 @@ def test_buffered_events_keep_their_original_trace_and_observation_time():
         with use_span(NonRecordingSpan(original)):
             mtel.event("exception", **payload)
             logger.exception("recorded outside an exception")
-        mtel.event("log.record", **payload)
+        mtel.event("log", **payload)
     after = time.time_ns()
     with collect_logs() as (records, sink):
 
@@ -651,7 +654,8 @@ def test_buffered_events_keep_their_original_trace_and_observation_time():
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(export).result()
-    assert [r.event_name for r in records] == ["exception", "log.record", "log.record"]
+    records.sort(key=lambda r: r.time_unix_nano)
+    assert [r.event_name for r in records] == ["exception", "log", "log"]
     for index, record in enumerate(records):
         assert before <= record.observed_time_unix_nano <= after
         attrs = {item.key: item.value for item in record.attributes}
@@ -683,7 +687,7 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
     handle = loguru.add(handler, format=lambda _: "{message}")
     try:
         with (
-            collect_logs(resources) as (records, _),
+            collect_logs(resources),
             capture_logger("comments.errors", handler) as logger,
         ):
             try:
@@ -698,14 +702,20 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
             logger.error("Declined", extra={"error.type": "rejected", "private": "value"})
     finally:
         loguru.remove(handle)
-    scopes = [
-        stream.scope.name
+    entries = [
+        (record, stream.scope.name)
         for group in resources
         for stream in group.scope_logs
-        for _ in stream.log_records
+        for record in stream.log_records
     ]
-    assert scopes == ["comments.errors", __name__, "comments.errors", "comments.errors"]
-    for i, record in enumerate(records):
+    entries.sort(key=lambda pair: pair[0].time_unix_nano)
+    assert [scope for _, scope in entries] == [
+        "comments.errors",
+        __name__,
+        "comments.errors",
+        "comments.errors",
+    ]
+    for i, (record, _) in enumerate(entries):
         attrs = {item.key: item.value for item in record.attributes}
         assert (
             attrs["code.function.name"].string_value

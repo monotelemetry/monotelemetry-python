@@ -1,39 +1,43 @@
 import atexit
 import logging
 import os
-import threading
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from datetime import datetime
-from itertools import groupby
-from queue import Empty, Full, Queue
-from time import time_ns
-from typing import ClassVar
-from urllib.parse import unquote
+from importlib.util import find_spec
+from urllib.parse import urlsplit
 
-import httpx
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
-    ExportLogsServiceRequest,
-    ExportLogsServiceResponse,
+from opentelemetry.attributes import BoundedAttributes
+from opentelemetry.context import Context
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceResponse
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    NonRecordingSpan,
+    SpanContext,
+    TraceFlags,
+    set_span_in_context,
 )
-from opentelemetry.proto.common.v1.common_pb2 import (
-    AnyValue,
-    ArrayValue,
-    InstrumentationScope,
-    KeyValue,
-    KeyValueList,
-)
-from opentelemetry.proto.logs.v1.logs_pb2 import (
-    SEVERITY_NUMBER_FATAL4,
-    SEVERITY_NUMBER_TRACE,
-    LogRecord,
-    SeverityNumber,
-)
-from opentelemetry.proto.resource.v1.resource_pb2 import Resource
+from opentelemetry.util.re import parse_env_headers
+from opentelemetry.util.types import AnyValue
+from requests import Session
 
 from ._core import Event, _delivering, _Source
 from .logging import _LogBody
 
+if find_spec("opentelemetry.logs") is not None:
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+    from opentelemetry.logs import LogRecord, SeverityNumber
+    from opentelemetry.sdk.logs import ReadWriteLogRecord
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor, LogRecordExportResult
+else:
+    from opentelemetry._logs import LogRecord, SeverityNumber
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.sdk._logs import ReadWriteLogRecord
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExportResult
+
+_NO_SPAN = set_span_in_context(INVALID_SPAN, Context())
 _RESOURCE_KEYS = {
     "service": "service.name",
     "version": "service.version",
@@ -50,26 +54,16 @@ _RESOURCE_KEYS = {
 }
 
 
-def _value(value) -> AnyValue:
-    if value is None:
-        return AnyValue()
-    if isinstance(value, bool):
-        return AnyValue(bool_value=value)
-    if isinstance(value, int) and -(2**63) <= value < 2**63:
-        return AnyValue(int_value=value)
-    if isinstance(value, float):
-        return AnyValue(double_value=value)
-    if isinstance(value, bytes):
-        return AnyValue(bytes_value=value)
+def _field(value: object) -> AnyValue:
+    if isinstance(value, int) and not -(2**63) <= value < 2**63:
+        return str(value)
     if isinstance(value, Mapping):
-        return AnyValue(kvlist_value=KeyValueList(values=_attributes(value)))
+        return {str(k): _field(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return AnyValue(array_value=ArrayValue(values=[_value(v) for v in value]))
-    return AnyValue(string_value=str(value))
-
-
-def _attributes(fields):
-    return [KeyValue(key=str(key), value=_value(value)) for key, value in fields.items()]
+        return [_field(v) for v in value]
+    if value is None or isinstance(value, (str, int, float, bytes)):
+        return value
+    return str(value)
 
 
 def _positive_int(value: str) -> int | None:
@@ -104,7 +98,7 @@ def _resource(source):
             ):
                 continue
             resource[key] = value
-    return Resource(attributes=_attributes(resource)), schema
+    return Resource(resource, schema_url=schema)
 
 
 def _encode(event: Event):
@@ -116,13 +110,20 @@ def _encode(event: Event):
         "mtel.source": source,
         "mtel.context": event["context"],
     }
-    scope = InstrumentationScope(name="monotelemetry")
-    schema = ""
+    level = body.get("levelno")
+    label = body.get("levelname")
+    message = body.get("message")
+    log = isinstance(body, _LogBody) or (
+        event["name"] == "log"
+        and type(level) is int
+        and isinstance(label, str)
+        and isinstance(message, str)
+    )
     if origin is not None and origin.scope:
-        name, version, schema, scope_attrs = origin.scope
-        scope = InstrumentationScope(
-            name=name, version=version, attributes=_attributes(scope_attrs)
-        )
+        scope = InstrumentationScope(*origin.scope)
+    else:
+        component = source.get("component") if log else None
+        scope = InstrumentationScope(component or "monotelemetry")
     if origin is not None and origin.span_event is not None:
         original = body if origin.span_event else body.get("attributes", {})
         if isinstance(original, Mapping):
@@ -135,7 +136,6 @@ def _encode(event: Event):
         attrs.setdefault("code.file.path", path)
         attrs.setdefault("code.line.number", number)
     if isinstance(body, _LogBody):
-        scope.name = source.get("component") or "monotelemetry"
         if body.pathname and "code.file.path" in attrs:
             attrs["code.file.path"] = body.pathname
         if body.function and not body.function.startswith("<"):
@@ -155,37 +155,73 @@ def _encode(event: Event):
         instant = instant[:-1] + "+00:00"
     whole, _, fraction = instant[:-6].partition(".")
     timestamp = datetime.fromisoformat(whole + instant[-6:])
-    record = LogRecord(
-        time_unix_nano=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
-        observed_time_unix_nano=origin.observed_ns if origin is not None else time_ns(),
-        event_name=event["name"],
-        attributes=_attributes(attrs),
-        dropped_attributes_count=origin.dropped_attributes if origin is not None else 0,
-    )
-    if isinstance(body, _LogBody):
-        level = body.get("levelno")
-        label = body.get("levelname")
-        if level == 5 and label == "TRACE":
-            record.severity_number = SEVERITY_NUMBER_TRACE
-        elif isinstance(level, int) and level >= logging.DEBUG:
-            band, step = divmod(level, 10)
-            number = min(band * 4 + min(step + 1, 4), SEVERITY_NUMBER_FATAL4)
-            record.severity_number = SeverityNumber.ValueType(number)
-        if isinstance(label, str):
-            record.severity_text = label
-        if isinstance(message := body.get("message"), str):
-            record.body.string_value = message
+    context = _NO_SPAN
     if origin is not None and origin.trace:
         trace_id, span_id, flags = origin.trace
-        record.trace_id = trace_id.to_bytes(16, "big")
-        record.span_id = span_id.to_bytes(8, "big")
-        record.flags = flags & 0xFF
-    return _resource(source), (scope, schema), record
+        span = NonRecordingSpan(SpanContext(trace_id, span_id, False, TraceFlags(flags)))
+        context = set_span_in_context(span, Context())
+    record = LogRecord(
+        context=context,
+        timestamp=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
+        observed_timestamp=origin.observed_ns if origin is not None else None,
+        event_name=event["name"],
+        attributes={key: _field(value) for key, value in attrs.items()},
+    )
+    if log:
+        if level == 5 and label == "TRACE":
+            record.severity_number = SeverityNumber.TRACE
+        elif isinstance(level, int) and level >= logging.DEBUG:
+            band, step = divmod(level, 10)
+            record.severity_number = SeverityNumber(min(band * 4 + min(step + 1, 4), 24))
+        if isinstance(label, str):
+            record.severity_text = label
+        if isinstance(message, str):
+            record.body = message
+    entry = ReadWriteLogRecord(record, _resource(source), scope)
+    if origin and origin.dropped_attributes and isinstance(record.attributes, BoundedAttributes):
+        record.attributes.dropped += origin.dropped_attributes
+    return entry
+
+
+class _Exporter(OTLPLogExporter):
+    def __init__(self, endpoint, headers, explicit):
+        self.dropped = 0
+        session = Session()
+        session.trust_env = False
+        session.hooks["response"].append(self._acknowledge)
+        if explicit:
+            inherited = parse_env_headers(
+                os.getenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
+                or os.getenv("OTEL_EXPORTER_OTLP_HEADERS", ""),
+                liberal=True,
+            )
+            remove = {k.lower() for k in inherited} - {k.lower() for k in headers or {}}
+
+            def strip_inherited(request):
+                for key in remove:
+                    request.headers.pop(key, None)
+                return request
+
+            session.auth = strip_inherited
+        super().__init__(endpoint=endpoint, headers=headers, session=session)
+
+    def _acknowledge(self, response, **kwargs):
+        if response.status_code == 200 and response.content:
+            ack = ExportLogsServiceResponse.FromString(response.content)
+            self.dropped += ack.partial_success.rejected_log_records
+
+    def export(self, batch):
+        token = _delivering.set(True)
+        try:
+            result = super().export(batch)
+            if result == LogRecordExportResult.FAILURE:
+                self.dropped += len(batch)
+            return result
+        finally:
+            _delivering.reset(token)
 
 
 class OTLP(AbstractContextManager):
-    _live: ClassVar[set["OTLP"]] = set()
-
     def __init__(self, endpoint: str | None = None, *, headers=None):
         explicit = endpoint is not None
         logs_url = os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
@@ -193,113 +229,35 @@ class OTLP(AbstractContextManager):
             endpoint = (
                 logs_url or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "http://localhost:4318"
             )
-            if headers is None:
-                raw = os.getenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS") or os.getenv(
-                    "OTEL_EXPORTER_OTLP_HEADERS", ""
-                )
-                headers = {}
-                for pair in raw.split(","):
-                    key, sep, value = pair.partition("=")
-                    if sep and key.strip():
-                        headers[key.strip()] = unquote(value.strip())
-        url = httpx.URL(endpoint if "://" in endpoint else f"http://{endpoint}")
-        if url.scheme not in {"http", "https"} or not url.host:
+        url = urlsplit(endpoint if "://" in endpoint else f"http://{endpoint}")
+        if url.scheme not in {"http", "https"} or not url.hostname:
             raise ValueError("Expected an HTTP OTLP endpoint")
-        if (explicit and url.path == "/") or (not explicit and not logs_url):
-            url = url.copy_with(path=url.path.rstrip("/") + "/v1/logs")
-        self._endpoint = url
-        self._headers = httpx.Headers(headers)
+        if (explicit and url.path in ("", "/")) or (not explicit and not logs_url):
+            url = url._replace(path=url.path.rstrip("/") + "/v1/logs")
+        self._exporter = _Exporter(url.geturl(), headers, explicit)
+        self._processor = BatchLogRecordProcessor(self._exporter)
         self._closed = False
-        self._reset()
-        self._live.add(self)
         atexit.register(self.close)
 
-    def _reset(self):
-        self._queue = Queue(maxsize=2048)
-        self._lock = threading.Lock()
-        self._worker: threading.Thread | None = None
-        self.dropped = 0
-
-    @classmethod
-    def _after_fork(cls):
-        for sink in cls._live:
-            sink._reset()
+    @property
+    def dropped(self) -> int:
+        return self._exporter.dropped
 
     def __call__(self, event: Event) -> None:
-        item = _encode(event)
-        with self._lock:
-            if self._closed:
-                self.dropped += 1
-                return
-            if self._worker is None:
-                self._client = httpx.Client(headers=self._headers, timeout=5, trust_env=False)
-                self._worker = threading.Thread(target=self._run, name="monotelemetry", daemon=True)
-                self._worker.start()
-            try:
-                self._queue.put_nowait(item)
-            except Full:
-                self.dropped += 1
+        if self._closed:
+            self._exporter.dropped += 1
+            return
+        self._processor.on_emit(_encode(event))
 
-    def flush(self) -> None:
-        self._queue.join()
+    def flush(self, timeout_millis: int = 30000) -> bool:
+        return self._processor.force_flush(timeout_millis)
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-        atexit.unregister(self.close)
-        self._live.discard(self)
-        if self._worker is None:
+        if self._closed:
             return
-        self.flush()
-        self._queue.put(None)
-        self._worker.join()
+        self._closed = True
+        atexit.unregister(self.close)
+        self._processor.shutdown()
 
     def __exit__(self, *exc) -> None:
         self.close()
-
-    def _run(self) -> None:
-        _delivering.set(True)
-        while True:
-            item = self._queue.get()
-            if item is None:
-                self._queue.task_done()
-                self._client.close()
-                return
-            batch = [item]
-            try:
-                while len(batch) < 128:
-                    batch.append(self._queue.get_nowait())
-            except Empty:
-                pass
-            try:
-                self._export(batch)
-            except Exception:
-                with self._lock:
-                    self.dropped += len(batch)
-                logging.getLogger(__name__).exception("Could not export %d log records", len(batch))
-            finally:
-                for _ in batch:
-                    self._queue.task_done()
-
-    def _export(self, batch) -> None:
-        request = ExportLogsServiceRequest()
-        for (resource, schema), group in groupby(batch, key=lambda row: row[0]):
-            target = request.resource_logs.add(resource=resource, schema_url=schema)
-            for (scope, scope_schema), items in groupby(group, key=lambda row: row[1]):
-                stream = target.scope_logs.add(scope=scope, schema_url=scope_schema)
-                stream.log_records.extend(item[2] for item in items)
-        response = self._client.post(
-            self._endpoint,
-            content=request.SerializeToString(),
-            headers={"content-type": "application/x-protobuf"},
-        )
-        response.raise_for_status()
-        result = ExportLogsServiceResponse.FromString(response.content)
-        with self._lock:
-            self.dropped += result.partial_success.rejected_log_records
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=OTLP._after_fork)

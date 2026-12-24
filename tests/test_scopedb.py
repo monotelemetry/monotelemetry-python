@@ -1,0 +1,129 @@
+import gzip
+import json
+import sys
+from contextlib import contextmanager
+from importlib.resources import files
+from threading import Event
+
+import httpx
+import pytest
+
+import monotelemetry as mtel
+
+if sys.version_info < (3, 11):
+    pytest.skip("pyscopedb requires Python 3.11 or newer", allow_module_level=True)
+else:
+    from pyscopedb import Client
+
+    from monotelemetry.scopedb import ScopeDBSink
+
+
+@contextmanager
+def scopedb(handler):
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        Client("https://scopedb.test", api_key="test-only", http_client=http) as client,
+    ):
+        yield client
+
+
+def test_scopedb_ingest():
+    requests = []
+    received = []
+
+    def ingest(request):
+        requests.append((request.method, request.url.path))
+        mtel.event("http.request")
+        lines = gzip.decompress(request.content).splitlines()
+        received.extend(json.loads(line) for line in lines)
+        return httpx.Response(200, json={"num_rows_inserted": len(lines)})
+
+    catalog = json.loads(files(mtel).joinpath("schemas/scopedb/catalog.json").read_bytes())
+    with scopedb(ingest) as client:
+        with ScopeDBSink(client, f"analytics.app.{catalog['name']}") as sink:
+            mtel.init("comments", version="2.4.1", sink=sink)
+            details = {"ids": [1, 2**64 - 1, -(2**63)], "values": [True, None, "雪", 0.25]}
+            with mtel.scope(comment_id="C9", user_id="U7"):
+                mtel.event("comment.posted", mentions=2, details=details)
+            details["ids"].clear()
+            assert sink.flush()
+            mtel.event("comment.saved")
+        assert sink.dropped == 0
+        with ScopeDBSink(client) as other:
+            mtel.init("notifications", sink=other)
+            mtel.event("notification.sent", recipient_id="U2")
+    custom = "/v1/catalog/databases/analytics/schemas/app/tables/events/ingest"
+    default = "/v1/catalog/databases/scopedb/schemas/public/tables/events/ingest"
+    assert requests == [("POST", custom), ("POST", custom), ("POST", default)]
+    assert [row["name"] for row in received] == [
+        "comment.posted",
+        "comment.saved",
+        "notification.sent",
+    ]
+    first = received[0]
+    assert set(first) == {column["name"] for column in catalog["columns"]}
+    assert first["time"].endswith("Z") and len(first["time"]) == 30
+    assert first["source"]["service"] == "comments"
+    assert first["source"]["version"] == "2.4.1"
+    assert first["source"]["location"].startswith("test_scopedb.py:")
+    assert first["context"] == {"comment_id": "C9", "user_id": "U7"}
+    assert first["body"] == {
+        "mentions": 2,
+        "details": {"ids": [1, str(2**64 - 1), -(2**63)], "values": [True, None, "雪", 0.25]},
+    }
+    assert received[1]["context"] == {}
+
+
+def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog):
+    requests = []
+
+    def ingest(request):
+        requests.append((request.method, request.url.path))
+        if len(requests) == 1:
+            error = {"code": "not_found", "message": "missing table for test-only"}
+            return httpx.Response(404, json={"error": error})
+        return httpx.Response(200, json={"num_rows_inserted": 0})
+
+    with scopedb(ingest) as client, ScopeDBSink(client, "missing") as sink:
+        mtel.init("comments", sink=sink)
+        mtel.event("refused")
+        assert not sink.flush()
+        assert sink.dropped == 1
+        mtel.event("unconfirmed")
+        assert not sink.close()
+        assert not sink.close()
+        mtel.event("closed")
+        assert sink.dropped == 3
+    path = "/v1/catalog/databases/scopedb/schemas/public/tables/missing/ingest"
+    assert requests == [("POST", path), ("POST", path)]
+    assert "test-only" not in caplog.text
+
+
+def test_scopedb_slow_server_and_bounded_queue():
+    started = Event()
+    release = Event()
+    received = []
+
+    def ingest(request):
+        started.set()
+        release.wait(5)
+        lines = gzip.decompress(request.content).splitlines()
+        received.extend(json.loads(line)["body"]["index"] for line in lines)
+        return httpx.Response(200, json={"num_rows_inserted": len(lines)})
+
+    with scopedb(ingest) as client, ScopeDBSink(client) as sink:
+        mtel.init("comments", sink=sink)
+        mtel.event("queued", index=0)
+        try:
+            assert started.wait(3)
+            assert not sink.flush(timeout_millis=1)
+            for index in range(1, 2050):
+                mtel.event("queued", index=index)
+            assert sink.dropped == 1
+        finally:
+            release.set()
+        assert not sink.flush()
+        assert received == list(range(2049))
+        mtel.event("recovered", index=2050)
+        assert sink.flush()
+        assert received[-1] == 2050

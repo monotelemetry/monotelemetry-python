@@ -1,0 +1,113 @@
+import json
+from importlib.resources import files
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import duckdb
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
+
+import monotelemetry as mtel
+from monotelemetry.duckdb import DuckDBSink
+
+SCHEMA = files(mtel).joinpath("schemas/duckdb/schema.sql").read_text(encoding="utf-8")
+COMMENT = mtel.Event(
+    time="2026-05-14T09:14:08.123456789Z",
+    name="comment.posted",
+    source={"service": "comments", "component": "publish"},
+    context={"user_id": "U7", "post_id": "P42", "comment_id": "C9"},
+    body={
+        "mentions": 2,
+        "details": [True, None, 2**64 - 1, {"text": "O'Brien 的评论", "score": 0.125}],
+    },
+)
+
+
+def test_active_trace_survives_database_delivery():
+    span = NonRecordingSpan(SpanContext(42, 7, False, TraceFlags(1)))
+    with duckdb.connect() as db:
+        db.execute(SCHEMA)
+        with DuckDBSink(db) as sink:
+            mtel.init("comments", sink=sink)
+            with use_span(span):
+                mtel.event("comment.posted")
+                with mtel.scope(trace_id="own"):
+                    mtel.event("comment.hidden")
+            mtel.event("comment.restored")
+        rows = dict(db.execute("SELECT name, context FROM events").fetchall())
+        assert rows == {
+            "comment.posted": {"trace_id": f"{42:032x}", "span_id": f"{7:016x}"},
+            "comment.hidden": {"trace_id": "own", "span_id": f"{7:016x}"},
+            "comment.restored": {},
+        }
+
+
+def test_duckdb_field_queries():
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "comments.duckdb"
+        with duckdb.connect(path, config={"storage_compatibility_version": "v1.5.0"}) as db:
+            db.execute(SCHEMA)
+            with DuckDBSink(db) as sink:
+                sink(COMMENT)
+                assert sink.flush()
+            assert sink.dropped == 0
+        with duckdb.connect(path, read_only=True) as db:
+            assert db.execute("""
+                SELECT epoch_ns(time), source, context, body FROM events
+                WHERE name = 'comment.posted' AND context.comment_id = 'C9'
+            """).fetchone() == (
+                1_778_750_048_123_456_789,
+                COMMENT["source"],
+                COMMENT["context"],
+                COMMENT["body"],
+            )
+            assert db.execute("""
+                SELECT context.user_id, count_if(context.post_id = 'P42'), sum(body.mentions)
+                FROM events
+                WHERE name = 'comment.posted' AND source.service = 'comments'
+                  AND time >= TIMESTAMP '2026-05-14 09:12:00'
+                  AND time < TIMESTAMP '2026-05-14 09:24:00'
+                GROUP BY context.user_id, date_trunc('minute', time)
+            """).fetchall() == [("U7", 1, 2)]
+
+
+def test_duckdb_json_in_caller_transaction():
+    with duckdb.connect() as db:
+        db.execute("SET TimeZone = 'America/Los_Angeles'")
+        db.execute("""
+            CREATE TEMP TABLE "select" (
+                name VARCHAR, time TIMESTAMPTZ, source JSON, context JSON, body JSON
+            )
+        """)
+        db.begin()
+        with DuckDBSink(db, "temp.main.select") as sink:
+            sink(COMMENT)
+        [row] = db.execute('SELECT epoch_us(time), source, context, body FROM "select"').fetchall()
+        assert row[0] == 1_778_750_048_123_456
+        assert [json.loads(value) for value in row[1:]] == [
+            COMMENT["source"],
+            COMMENT["context"],
+            COMMENT["body"],
+        ]
+        db.rollback()
+        assert db.execute('SELECT * FROM "select"').fetchall() == []
+
+
+def test_duckdb_recovers_after_failed_batches():
+    with duckdb.connect() as db:
+        with DuckDBSink(db) as sink:
+            sink(COMMENT)
+            assert not sink.flush()
+            assert sink.dropped == 1
+            db.execute(SCHEMA)
+            db.execute("CREATE UNIQUE INDEX event_names ON events (name)")
+            sink(COMMENT)
+            sink(COMMENT)
+            assert not sink.flush()
+            assert sink.dropped == 3
+            mtel.init("notifications", version="2.4.0", sink=sink)
+            with mtel.scope(comment_id="C9"):
+                mtel.event("notification.sent", recipient_id="U2")
+        assert db.execute("""
+            SELECT name, body.recipient_id, body.reason, source.version FROM events
+            WHERE context.comment_id = 'C9'
+        """).fetchall() == [("notification.sent", "U2", None, "2.4.0")]

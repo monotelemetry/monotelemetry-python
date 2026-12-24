@@ -26,7 +26,7 @@ class LoggingHandler(logging.Handler):
             body.has_exception = bool(record.exc_info and record.exc_info[1] is not None)
             name = body.get("event_name")
             if not isinstance(name, str) or not name:
-                name = "log.record"
+                name = "log"
             body["message"] = record.getMessage()
             body["levelname"] = record.levelname
             body["levelno"] = record.levelno
