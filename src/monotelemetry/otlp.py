@@ -14,6 +14,7 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, ArrayValue, KeyValue, KeyValueList
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.trace import get_current_span
 
 from ._core import Event
 
@@ -68,6 +69,11 @@ def _encode(event: Event):
         event_name=event["name"],
         attributes=_attributes(attrs),
     )
+    span = get_current_span().get_span_context()
+    if span.is_valid:
+        record.trace_id = span.trace_id.to_bytes(16, "big")
+        record.span_id = span.span_id.to_bytes(8, "big")
+        record.flags = span.trace_flags & 0xFF
     return resource, record
 
 

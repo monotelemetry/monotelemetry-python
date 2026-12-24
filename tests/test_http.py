@@ -10,12 +10,14 @@ import requests
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import RedirectResponse
+from fastapi.responses import Response as HTTPResponse
 from flask import Flask, Response
 from flask import request as flask_request
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
 )
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
 from werkzeug.serving import make_server
 
 import monotelemetry as mtel
@@ -263,3 +265,49 @@ def test_flask_stream_and_custom_otlp_path():
     attrs = {item.key: item.value for item in records[0].attributes}
     context = {item.key: item.value for item in attrs["mtel.context"].kvlist_value.values}
     assert context["post_id"].string_value == "P42"
+
+
+def test_otlp_correlates_only_with_an_active_valid_span():
+    collector = FastAPI()
+    records = []
+
+    @collector.post("/v1/logs")
+    async def ingest(request: Request):
+        payload = ExportLogsServiceRequest.FromString(await request.body())
+        for group in payload.resource_logs:
+            for stream in group.scope_logs:
+                records.extend(stream.log_records)
+        return HTTPResponse(media_type="application/x-protobuf")
+
+    valid = SpanContext(
+        trace_id=0x0123456789ABCDEF0123456789ABCDEF,
+        span_id=0x0123456789ABCDEF,
+        is_remote=True,
+        trace_flags=TraceFlags(3),
+    )
+    invalid = SpanContext(valid.trace_id, 0, False, TraceFlags(1))
+    local = {"trace_id": "a" * 32, "span_id": "b" * 16, "trace_flags": "01"}
+    with serve(collector) as base, OTLP(base) as sink:
+        mtel.init("comments", sink=sink)
+        with mtel.scope(**local):
+            with use_span(NonRecordingSpan(valid)):
+                mtel.event("comment.posted")
+            with use_span(NonRecordingSpan(invalid)):
+                mtel.event("comment.hidden")
+            mtel.event("comment.restored")
+
+    assert sink.dropped == 0
+    active, invalid_record, untraced = records
+    assert active.trace_id.hex() == "0123456789abcdef0123456789abcdef"
+    assert active.span_id.hex() == "0123456789abcdef"
+    assert active.flags == 3
+    for record in (invalid_record, untraced):
+        assert not {"trace_id", "span_id", "flags"} & {
+            field.name for field, _ in record.ListFields()
+        }
+    for record in records:
+        attrs = {item.key: item.value for item in record.attributes}
+        context = {
+            item.key: item.value.string_value for item in attrs["mtel.context"].kvlist_value.values
+        }
+        assert context == local
