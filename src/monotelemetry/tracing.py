@@ -31,8 +31,8 @@ class SpanEventProcessor(SpanProcessor):
             return
         identity = span.get_span_context()
         fields = context()
-        fields["trace_id"] = f"{identity.trace_id:032x}"
-        fields["span_id"] = f"{identity.span_id:016x}"
+        fields.setdefault("trace_id", f"{identity.trace_id:032x}")
+        fields.setdefault("span_id", f"{identity.span_id:016x}")
         self._contexts[identity.trace_id, identity.span_id] = fields
         with _activate(fields), use_span(NonRecordingSpan(identity)):
             _emit("span.started", _body(span), _source(span, span.attributes), span.start_time)

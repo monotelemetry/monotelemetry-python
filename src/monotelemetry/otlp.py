@@ -13,10 +13,16 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceResponse,
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, ArrayValue, KeyValue, KeyValueList
-from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.proto.logs.v1.logs_pb2 import (
+    SEVERITY_NUMBER_FATAL4,
+    SEVERITY_NUMBER_TRACE,
+    LogRecord,
+    SeverityNumber,
+)
 from opentelemetry.trace import get_current_span
 
 from ._core import Event, _delivering
+from .logging import _LogBody
 
 _RESOURCE_KEYS = {
     "service": "service.name",
@@ -70,6 +76,20 @@ def _encode(event: Event):
         event_name=event["name"],
         attributes=_attributes(attrs),
     )
+    body = event["body"]
+    if isinstance(body, _LogBody):
+        level = body.get("levelno")
+        label = body.get("levelname")
+        if level == 5 and label == "TRACE":
+            record.severity_number = SEVERITY_NUMBER_TRACE
+        elif isinstance(level, int) and level >= logging.DEBUG:
+            band, step = divmod(level, 10)
+            number = min(band * 4 + min(step + 1, 4), SEVERITY_NUMBER_FATAL4)
+            record.severity_number = SeverityNumber.ValueType(number)
+        if isinstance(label, str):
+            record.severity_text = label
+        if isinstance(message := body.get("message"), str):
+            record.body.string_value = message
     span = get_current_span().get_span_context()
     if span.is_valid:
         record.trace_id = span.trace_id.to_bytes(16, "big")

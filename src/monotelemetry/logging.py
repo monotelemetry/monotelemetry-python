@@ -1,9 +1,13 @@
 import logging
 import os
 
-from ._core import _delivering, _emit, scope
+from ._core import _activate, _delivering, _emit, context
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
+
+
+class _LogBody(dict):
+    __slots__ = ()
 
 
 class LoggingHandler(logging.Handler):
@@ -27,7 +31,8 @@ class LoggingHandler(logging.Handler):
             if not isinstance(name, str) or not name:
                 name = "log.record"
             body["message"] = record.getMessage()
-            body["level"] = "warn" if record.levelname == "WARNING" else record.levelname.lower()
+            body["levelname"] = record.levelname
+            body["levelno"] = record.levelno
             if record.exc_info:
                 body["exception"] = logging.Formatter().formatException(record.exc_info)
             elif record.exc_text:
@@ -40,12 +45,11 @@ class LoggingHandler(logging.Handler):
             }
             identity = self._current_span().get_span_context() if self._current_span else None
             timestamp = int(record.created * 1_000_000_000)
+            fields = context()
             if identity and identity.is_valid:
-                with scope(
-                    trace_id=f"{identity.trace_id:032x}", span_id=f"{identity.span_id:016x}"
-                ):
-                    _emit(name, body, source, timestamp)
-            else:
-                _emit(name, body, source, timestamp)
+                fields.setdefault("trace_id", f"{identity.trace_id:032x}")
+                fields.setdefault("span_id", f"{identity.span_id:016x}")
+            with _activate(fields):
+                _emit(name, _LogBody(body), source, timestamp)
         except (LookupError, OSError, OverflowError, TypeError, ValueError):
             self.handleError(record)

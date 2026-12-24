@@ -1,9 +1,11 @@
 import asyncio
+import json
 import logging
 import socket
 import threading
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -295,7 +297,7 @@ def collect_logs():
 
     with serve(collector) as base, OTLP(base) as sink:
         mtel.init("comments", sink=sink)
-        yield records
+        yield records, sink
     assert sink.dropped == 0
 
 
@@ -308,7 +310,7 @@ def test_otlp_correlates_only_with_an_active_valid_span():
     )
     invalid = SpanContext(valid.trace_id, 0, False, TraceFlags(1))
     local = {"trace_id": "a" * 32, "span_id": "b" * 16, "trace_flags": "01"}
-    with collect_logs() as records, mtel.scope(**local):
+    with collect_logs() as (records, _), mtel.scope(**local):
         with use_span(NonRecordingSpan(valid)):
             mtel.event("comment.posted")
         with use_span(NonRecordingSpan(invalid)):
@@ -345,14 +347,17 @@ def test_python_logging_and_loguru_to_otlp():
     for emitter in levels:
         emitter.addHandler(handler)
         emitter.setLevel(logging.DEBUG)
-    handle = loguru.add(handler, format="{message}")
+    handle = loguru.add(handler, format="{message}", level="TRACE")
     try:
-        with collect_logs() as records, mtel.scope(post_id="P42"):
+        with collect_logs() as (records, _), mtel.scope(post_id="P42"):
             start = time.time_ns()
             logger.warning("Hidden %s", "C1", extra={"event_name": "comment.hidden", "attempt": 2})
             with use_span(NonRecordingSpan(SpanContext(123, 17, False, TraceFlags(1)))):
                 logger.info("Restored")
-            loguru.bind(event_name="comment.created", characters=42).info("Sent {}", "C2")
+            loguru.bind(event_name="comment.created", characters=42, level="editor").success(
+                "Sent {}", "C2"
+            )
+            loguru.bind(event_name="comment.read").trace("Read {}", "C3")
             end = time.time_ns()
     finally:
         loguru.remove(handle)
@@ -360,7 +365,12 @@ def test_python_logging_and_loguru_to_otlp():
             emitter.removeHandler(handler)
             emitter.setLevel(level)
         handler.close()
-    assert [r.event_name for r in records] == ["comment.hidden", "log.record", "comment.created"]
+    assert [r.event_name for r in records] == [
+        "comment.hidden",
+        "log.record",
+        "comment.created",
+        "comment.read",
+    ]
     for record in records:
         assert start - 1_000_000 <= record.time_unix_nano <= end + 1_000_000
         attrs = {item.key: item.value for item in record.attributes}
@@ -368,14 +378,21 @@ def test_python_logging_and_loguru_to_otlp():
         source = fields(attrs["mtel.source"])
         assert source["location"].string_value.startswith("test_http.py:")
         body = fields(attrs["mtel.body"])
+        assert record.body.string_value == body["message"].string_value
+        assert record.severity_text == body["levelname"].string_value
         if record.event_name == "comment.hidden":
             assert source["component"].string_value == "comments.server"
-            assert body["message"].string_value == "Hidden C1"
-            assert body["level"].string_value == "warn"
+            assert record.body.string_value == "Hidden C1"
+            assert record.severity_text == "WARNING"
+            assert record.severity_number == 13
+            assert body["levelno"].int_value == logging.WARNING
+            assert "level" not in body
             assert body["attempt"].int_value == 2
         elif record.event_name == "log.record":
-            assert body["message"].string_value == "Restored"
-            assert body["level"].string_value == "info"
+            assert record.body.string_value == "Restored"
+            assert record.severity_text == "INFO"
+            assert record.severity_number == 9
+            assert body["levelno"].int_value == logging.INFO
             assert (
                 fields(attrs["mtel.context"])["trace_id"].string_value
                 == record.trace_id.hex()
@@ -386,9 +403,144 @@ def test_python_logging_and_loguru_to_otlp():
                 == record.span_id.hex()
                 == f"{17:016x}"
             )
+        elif record.event_name == "comment.read":
+            assert record.body.string_value == "Read C3"
+            assert record.severity_text == "TRACE"
+            assert record.severity_number == 1
+            assert body["levelno"].int_value == 5
         else:
-            assert body["message"].string_value == "Sent C2"
+            assert record.body.string_value == "Sent C2"
+            assert record.severity_text == "SUCCESS"
+            assert record.severity_number == 12
+            assert body["levelno"].int_value == 25
+            assert body["level"].string_value == "editor"
             assert body["characters"].int_value == 42
+
+
+@contextmanager
+def capture_logger(name, handler):
+    logger = logging.getLogger(name)
+    previous = logger.level
+    logger.setLevel(1)
+    logger.addHandler(handler)
+    try:
+        yield logger
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
+        handler.close()
+
+
+def test_buffered_logging_preserves_native_levels_and_user_fields():
+    events = []
+    mtel.init("comments", sink=events.append)
+    handler = mtel.LoggingHandler(level=5)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    levels = {
+        6: 0,
+        10: 5,
+        12: 7,
+        19: 8,
+        20: 9,
+        23: 12,
+        30: 13,
+        35: 16,
+        40: 17,
+        41: 18,
+        50: 21,
+        53: 24,
+        60: 24,
+    }
+    with capture_logger("comments.review", handler) as logger:
+        logger.log(4, "below handler threshold")
+        for level in levels:
+            logger.log(
+                level,
+                "Accepted %d",
+                level,
+                extra={"event_name": "comment.accepted", "level": "editor"},
+            )
+    assert len(events) == len(levels)
+    with collect_logs() as (records, sink):
+        for event in deepcopy(events):
+            sink(event)
+        filtered = deepcopy(events[0])
+        filtered["body"].clear()
+        sink(filtered)
+    assert not {"severity_number", "severity_text", "body"} & {
+        field.name for field, _ in records.pop().ListFields()
+    }
+    assert len(records) == len(events)
+    for level, event, record in zip(levels, json.loads(json.dumps(events)), records, strict=True):
+        assert set(event) == {"time", "name", "source", "context", "body"}
+        assert event["name"] == record.event_name == "comment.accepted"
+        assert event["body"] == {
+            "message": f"Accepted {level}",
+            "level": "editor",
+            "levelname": logging.getLevelName(level),
+            "levelno": level,
+        }
+        assert record.body.string_value == event["body"]["message"]
+        assert record.severity_number == levels[level]
+        assert record.severity_text == event["body"]["levelname"]
+        attrs = {item.key: item.value for item in record.attributes}
+        body = fields(attrs["mtel.body"])
+        assert body.keys() == event["body"].keys()
+        assert body["level"].string_value == "editor"
+        assert body["levelno"].int_value == level
+
+
+def test_log_origin_and_application_ids_survive_identical_event_fields():
+    provider = TracerProvider()
+    provider.add_span_processor(SpanEventProcessor())
+    tracer = provider.get_tracer("comments.backend")
+    handler = mtel.LoggingHandler()
+    payload = {
+        "message": "Saved",
+        "levelname": "WARNING",
+        "levelno": logging.WARNING,
+        "level": "editor",
+    }
+    local = {"trace_id": "domain-trace", "span_id": "domain-span"}
+    try:
+        with (
+            collect_logs() as (records, _),
+            mtel.scope(**local),
+            capture_logger("comments.backend", handler) as logger,
+        ):
+            with tracer.start_as_current_span("log.record", attributes=payload) as span:
+                mtel.event("log.record", **payload)
+                logger.warning("Saved", extra={"level": "editor"})
+                span.add_event("log.record", payload)
+            assert mtel.context() == local
+    finally:
+        provider.shutdown()
+    assert [record.event_name for record in records] == [
+        "span.started",
+        "log.record",
+        "log.record",
+        "log.record",
+        "span.ended",
+    ]
+    identity = span.get_span_context()
+    for i, record in enumerate(records):
+        assert record.trace_id.hex() == f"{identity.trace_id:032x}"
+        assert record.span_id.hex() == f"{identity.span_id:016x}"
+        attrs = {item.key: item.value for item in record.attributes}
+        assert {k: v.string_value for k, v in fields(attrs["mtel.context"]).items()} == local
+        if record.event_name == "log.record":
+            body = fields(attrs["mtel.body"])
+            assert {
+                k: v.int_value if k == "levelno" else v.string_value for k, v in body.items()
+            } == payload
+        if i == 2:
+            assert record.severity_number == 13
+            assert record.severity_text == "WARNING"
+            assert record.body.string_value == "Saved"
+        else:
+            assert not {"severity_number", "severity_text", "body"} & {
+                field.name for field, _ in record.ListFields()
+            }
 
 
 def test_otel_recording_spans_and_explicit_events_to_otlp():
@@ -396,7 +548,7 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
     provider.add_span_processor(SpanEventProcessor())
     tracer = provider.get_tracer("comments.backend")
     start = 1_700_000_000_123_456_789
-    with collect_logs() as records:
+    with collect_logs() as (records, _):
         with mtel.scope(post_id="P42"):
             parent = tracer.start_span("ingress", kind=SpanKind.SERVER, start_time=start)
             with use_span(parent):
