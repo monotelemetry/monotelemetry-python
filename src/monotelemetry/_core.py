@@ -18,6 +18,7 @@ class Event(TypedDict):
 
 
 _fields: ContextVar[dict[str, str]] = ContextVar("monotelemetry.context")
+_delivering = ContextVar("monotelemetry.delivering", default=False)
 _config: tuple[dict[str, str], Callable[[Event], None]] | None = None
 
 
@@ -48,23 +49,36 @@ def scope(**fields: object):
 
 
 def event(name: str, /, **body: Any) -> None:
-    config = _config
-    if config is None:
+    if _config is None:
         return
-    source, sink = config
     frame = sys._getframe(1)
     file = os.path.basename(frame.f_code.co_filename)
     component = frame.f_globals.get("__name__", "__main__")
     if component == "__main__":
         component = os.path.splitext(file)[0]
+    _emit(name, body, {"component": component, "location": f"{file}:{frame.f_lineno}"})
+
+
+def _emit(
+    name: str, body: dict[str, Any], source: dict[str, str], timestamp_ns: int | None = None
+) -> None:
+    config = _config
+    if config is None or _delivering.get():
+        return
+    configured, sink = config
+    if timestamp_ns is None:
+        timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    else:
+        seconds, nanos = divmod(timestamp_ns, 1_000_000_000)
+        instant = datetime.fromtimestamp(seconds, timezone.utc)
+        timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
     record = Event(
-        time=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        name=name,
-        source={**source, "component": component, "location": f"{file}:{frame.f_lineno}"},
-        context=context(),
-        body=body,
+        time=timestamp, name=name, source={**configured, **source}, context=context(), body=body
     )
+    token = _delivering.set(True)
     try:
         sink(record)
     except Exception:
         logging.getLogger(__name__).exception("Could not deliver MonoTelemetry event %s", name)
+    finally:
+        _delivering.reset(token)

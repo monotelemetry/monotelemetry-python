@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import socket
 import threading
 import time
@@ -13,16 +14,28 @@ from fastapi.responses import RedirectResponse
 from fastapi.responses import Response as HTTPResponse
 from flask import Flask, Response
 from flask import request as flask_request
+from loguru import logger as loguru
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
 )
-from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import (
+    Link,
+    NonRecordingSpan,
+    SpanContext,
+    SpanKind,
+    Status,
+    StatusCode,
+    TraceFlags,
+    use_span,
+)
 from werkzeug.serving import make_server
 
 import monotelemetry as mtel
 from monotelemetry.http import ASGI, WSGI, httpx_hooks, mount_requests
 from monotelemetry.otlp import OTLP
+from monotelemetry.tracing import SpanEventProcessor
 
 
 @contextmanager
@@ -267,7 +280,8 @@ def test_flask_stream_and_custom_otlp_path():
     assert context["post_id"].string_value == "P42"
 
 
-def test_otlp_correlates_only_with_an_active_valid_span():
+@contextmanager
+def collect_logs():
     collector = FastAPI()
     records = []
 
@@ -279,6 +293,13 @@ def test_otlp_correlates_only_with_an_active_valid_span():
                 records.extend(stream.log_records)
         return HTTPResponse(media_type="application/x-protobuf")
 
+    with serve(collector) as base, OTLP(base) as sink:
+        mtel.init("comments", sink=sink)
+        yield records
+    assert sink.dropped == 0
+
+
+def test_otlp_correlates_only_with_an_active_valid_span():
     valid = SpanContext(
         trace_id=0x0123456789ABCDEF0123456789ABCDEF,
         span_id=0x0123456789ABCDEF,
@@ -287,16 +308,13 @@ def test_otlp_correlates_only_with_an_active_valid_span():
     )
     invalid = SpanContext(valid.trace_id, 0, False, TraceFlags(1))
     local = {"trace_id": "a" * 32, "span_id": "b" * 16, "trace_flags": "01"}
-    with serve(collector) as base, OTLP(base) as sink:
-        mtel.init("comments", sink=sink)
-        with mtel.scope(**local):
-            with use_span(NonRecordingSpan(valid)):
-                mtel.event("comment.posted")
-            with use_span(NonRecordingSpan(invalid)):
-                mtel.event("comment.hidden")
-            mtel.event("comment.restored")
+    with collect_logs() as records, mtel.scope(**local):
+        with use_span(NonRecordingSpan(valid)):
+            mtel.event("comment.posted")
+        with use_span(NonRecordingSpan(invalid)):
+            mtel.event("comment.hidden")
+        mtel.event("comment.restored")
 
-    assert sink.dropped == 0
     active, invalid_record, untraced = records
     assert active.trace_id.hex() == "0123456789abcdef0123456789abcdef"
     assert active.span_id.hex() == "0123456789abcdef"
@@ -311,3 +329,133 @@ def test_otlp_correlates_only_with_an_active_valid_span():
             item.key: item.value.string_value for item in attrs["mtel.context"].kvlist_value.values
         }
         assert context == local
+
+
+def fields(value):
+    return {item.key: item.value for item in value.kvlist_value.values}
+
+
+def test_python_logging_and_loguru_to_otlp():
+    handler = mtel.LoggingHandler()
+    logger = logging.getLogger("comments.server")
+    levels = {
+        emitter: emitter.level
+        for emitter in (logger, logging.getLogger("httpx"), logging.getLogger("httpcore"))
+    }
+    for emitter in levels:
+        emitter.addHandler(handler)
+        emitter.setLevel(logging.DEBUG)
+    handle = loguru.add(handler, format="{message}")
+    try:
+        with collect_logs() as records, mtel.scope(post_id="P42"):
+            start = time.time_ns()
+            logger.warning("Hidden %s", "C1", extra={"event_name": "comment.hidden", "attempt": 2})
+            with use_span(NonRecordingSpan(SpanContext(123, 17, False, TraceFlags(1)))):
+                logger.info("Restored")
+            loguru.bind(event_name="comment.created", characters=42).info("Sent {}", "C2")
+            end = time.time_ns()
+    finally:
+        loguru.remove(handle)
+        for emitter, level in levels.items():
+            emitter.removeHandler(handler)
+            emitter.setLevel(level)
+        handler.close()
+    assert [r.event_name for r in records] == ["comment.hidden", "log.record", "comment.created"]
+    for record in records:
+        assert start - 1_000_000 <= record.time_unix_nano <= end + 1_000_000
+        attrs = {item.key: item.value for item in record.attributes}
+        assert fields(attrs["mtel.context"])["post_id"].string_value == "P42"
+        source = fields(attrs["mtel.source"])
+        assert source["location"].string_value.startswith("test_http.py:")
+        body = fields(attrs["mtel.body"])
+        if record.event_name == "comment.hidden":
+            assert source["component"].string_value == "comments.server"
+            assert body["message"].string_value == "Hidden C1"
+            assert body["level"].string_value == "warn"
+            assert body["attempt"].int_value == 2
+        elif record.event_name == "log.record":
+            assert body["message"].string_value == "Restored"
+            assert body["level"].string_value == "info"
+            assert (
+                fields(attrs["mtel.context"])["trace_id"].string_value
+                == record.trace_id.hex()
+                == f"{123:032x}"
+            )
+            assert (
+                fields(attrs["mtel.context"])["span_id"].string_value
+                == record.span_id.hex()
+                == f"{17:016x}"
+            )
+        else:
+            assert body["message"].string_value == "Sent C2"
+            assert body["characters"].int_value == 42
+
+
+def test_otel_recording_spans_and_explicit_events_to_otlp():
+    provider = TracerProvider()
+    provider.add_span_processor(SpanEventProcessor())
+    tracer = provider.get_tracer("comments.backend")
+    start = 1_700_000_000_123_456_789
+    with collect_logs() as records:
+        with mtel.scope(post_id="P42"):
+            parent = tracer.start_span("ingress", kind=SpanKind.SERVER, start_time=start)
+            with use_span(parent):
+                child = tracer.start_span(
+                    "write",
+                    kind=SpanKind.CLIENT,
+                    start_time=start + 5,
+                    links=[Link(parent.get_span_context(), {"rel": "request"})],
+                )
+                child.set_attribute("rows", 3)
+                child.add_event(
+                    "comment.persisted",
+                    {"code.file.path": "comments.py", "code.line.number": 7, "id": 1},
+                    timestamp=start + 7,
+                )
+                child.set_status(Status(StatusCode.ERROR, "busy"))
+        child.end(end_time=start + 9)
+        parent.end(end_time=start + 10)
+        provider.shutdown()
+    assert [r.event_name for r in records] == [
+        "span.started",
+        "span.started",
+        "comment.persisted",
+        "span.ended",
+        "span.ended",
+    ]
+    assert [r.time_unix_nano - start for r in records] == [0, 5, 7, 9, 10]
+    for index, record in enumerate(records):
+        identity = (parent if index in (0, 4) else child).get_span_context()
+        attrs = {item.key: item.value for item in record.attributes}
+        context = fields(attrs["mtel.context"])
+        assert context["post_id"].string_value == "P42"
+        assert (
+            context["trace_id"].string_value == record.trace_id.hex() == f"{identity.trace_id:032x}"
+        )
+        assert context["span_id"].string_value == record.span_id.hex() == f"{identity.span_id:016x}"
+        source = fields(attrs["mtel.source"])
+        assert source["component"].string_value == "comments.backend"
+        body = fields(attrs["mtel.body"])
+        assert "duration_ms" not in body
+        if index == 2:
+            assert body["id"].int_value == 1
+            assert source["location"].string_value == "comments.py:7"
+            continue
+        if index in (0, 4):
+            assert body["kind"].string_value == "server"
+            assert body["span_name"].string_value == "ingress"
+            assert "parent_span_id" not in body
+            if index == 4:
+                assert body["status"].string_value == "unset"
+            continue
+        assert body["kind"].string_value == "client"
+        assert body["span_name"].string_value == "write"
+        assert body["parent_span_id"].string_value == records[0].span_id.hex()
+        if index == 3:
+            assert body["status"].string_value == "error"
+            assert body["status_message"].string_value == "busy"
+            assert fields(body["attributes"])["rows"].int_value == 3
+            link = fields(body["links"].array_value.values[0])
+            assert link["trace_id"].string_value == records[0].trace_id.hex()
+            assert link["span_id"].string_value == records[0].span_id.hex()
+            assert fields(link["attributes"])["rel"].string_value == "request"

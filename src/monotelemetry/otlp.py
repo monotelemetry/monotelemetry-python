@@ -16,7 +16,7 @@ from opentelemetry.proto.common.v1.common_pb2 import AnyValue, ArrayValue, KeyVa
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
 from opentelemetry.trace import get_current_span
 
-from ._core import Event
+from ._core import Event, _delivering
 
 _RESOURCE_KEYS = {
     "service": "service.name",
@@ -63,9 +63,10 @@ def _encode(event: Event):
         if key in source and mapped not in source:
             source[mapped] = source.pop(key)
     resource = tuple(sorted(source.items()))
-    timestamp = datetime.fromisoformat(event["time"].replace("Z", "+00:00"))
+    whole, _, fraction = event["time"].removesuffix("Z").partition(".")
+    timestamp = datetime.fromisoformat(whole + "+00:00")
     record = LogRecord(
-        time_unix_nano=int(timestamp.timestamp()) * 1_000_000_000 + timestamp.microsecond * 1000,
+        time_unix_nano=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction.ljust(9, "0")),
         event_name=event["name"],
         attributes=_attributes(attrs),
     )
@@ -138,16 +139,17 @@ class OTLP(AbstractContextManager):
         self.flush()
         self._queue.put(None)
         self._worker.join()
-        self._client.close()
 
     def __exit__(self, *exc) -> None:
         self.close()
 
     def _run(self) -> None:
+        _delivering.set(True)
         while True:
             item = self._queue.get()
             if item is None:
                 self._queue.task_done()
+                self._client.close()
                 return
             batch = [item]
             try:
