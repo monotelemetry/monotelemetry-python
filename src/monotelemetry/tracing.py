@@ -1,12 +1,23 @@
 from opentelemetry.sdk.trace import SpanProcessor
-from opentelemetry.trace import NonRecordingSpan, use_span
 
-from ._core import _activate, _delivering, _emit, context
+from ._core import _activate, _delivering, _emit, _Source, context
 
 
-def _source(span, attributes):
+def _source(span, attributes, *, event=False):
     scope = span.instrumentation_scope
-    source = {"component": scope.name} if scope else {}
+    source = _Source()
+    source.span_event = event
+    source.dropped_attributes = getattr(span, "dropped_attributes", 0)
+    if scope:
+        source["component"] = scope.name
+        source.scope = (
+            scope.name,
+            scope.version or "",
+            scope.schema_url or "",
+            dict(getattr(scope, "attributes", None) or {}),
+        )
+    if span.resource:
+        source.resource = span.resource.schema_url or "", dict(span.resource.attributes)
     if attributes:
         path = attributes.get("code.file.path") or attributes.get("code.filepath")
         line = attributes.get("code.line.number") or attributes.get("code.lineno")
@@ -15,10 +26,16 @@ def _source(span, attributes):
     return source
 
 
-def _body(span) -> dict[str, object]:
-    body: dict[str, object] = {"span_name": span.name, "kind": span.kind.name.lower()}
+def _body(span, identity) -> dict[str, object]:
+    body: dict[str, object] = {
+        "span_name": span.name,
+        "kind": span.kind.name.lower(),
+        "attributes": dict(span.attributes or {}),
+    }
     if span.parent and span.parent.is_valid:
         body["parent_span_id"] = f"{span.parent.span_id:016x}"
+    if identity.trace_state:
+        body["trace_state"] = identity.trace_state.to_header()
     return body
 
 
@@ -30,12 +47,14 @@ class SpanEventProcessor(SpanProcessor):
         if _delivering.get():
             return
         identity = span.get_span_context()
-        fields = context()
-        fields.setdefault("trace_id", f"{identity.trace_id:032x}")
-        fields.setdefault("span_id", f"{identity.span_id:016x}")
-        self._contexts[identity.trace_id, identity.span_id] = fields
-        with _activate(fields), use_span(NonRecordingSpan(identity)):
-            _emit("span.started", _body(span), _source(span, span.attributes), span.start_time)
+        self._contexts[identity.trace_id, identity.span_id] = context()
+        _emit(
+            "span.started",
+            _body(span, identity),
+            _source(span, span.attributes),
+            span.start_time,
+            span=identity,
+        )
 
     def on_end(self, span):
         identity = span.get_span_context()
@@ -44,25 +63,35 @@ class SpanEventProcessor(SpanProcessor):
         fields = self._contexts.pop((identity.trace_id, identity.span_id), None)
         if fields is None:
             return
-        with _activate(fields), use_span(NonRecordingSpan(identity)):
+        with _activate(fields):
             for item in span.events:
-                body = dict(item.attributes or {})
-                _emit(item.name, body, _source(span, body), item.timestamp)
-            body = _body(span)
+                attrs = dict(item.attributes or {})
+                source = _source(span, attrs, event=True)
+                source.dropped_attributes = getattr(item, "dropped_attributes", 0)
+                _emit(item.name, attrs, source, item.timestamp, span=identity)
+            body = _body(span, identity)
             body["status"] = span.status.status_code.name.lower()
             if span.status.description:
                 body["status_message"] = span.status.description
-            body["attributes"] = dict(span.attributes or {})
+            for key in ("dropped_attributes", "dropped_events", "dropped_links"):
+                if count := getattr(span, key, 0):
+                    body[f"{key}_count"] = count
             if span.links:
-                body["links"] = [
-                    {
+                links = []
+                for link in span.links:
+                    entry = {
                         "trace_id": f"{link.context.trace_id:032x}",
                         "span_id": f"{link.context.span_id:016x}",
+                        "trace_flags": int(link.context.trace_flags),
                         "attributes": dict(link.attributes or {}),
                     }
-                    for link in span.links
-                ]
-            _emit("span.ended", body, _source(span, span.attributes), span.end_time)
+                    if link.context.trace_state:
+                        entry["trace_state"] = link.context.trace_state.to_header()
+                    if count := getattr(link, "dropped_attributes", 0):
+                        entry["dropped_attributes_count"] = count
+                    links.append(entry)
+                body["links"] = links
+            _emit("span.ended", body, _source(span, span.attributes), span.end_time, span=identity)
 
     def shutdown(self):
         self._contexts.clear()

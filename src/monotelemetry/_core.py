@@ -6,7 +6,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from time import time_ns
 from typing import Any, TypedDict
+
+try:
+    from opentelemetry.trace import get_current_span
+except ImportError:
+    get_current_span = None
 
 
 class Event(TypedDict):
@@ -15,6 +21,19 @@ class Event(TypedDict):
     source: dict[str, str]
     context: dict[str, str]
     body: dict[str, Any]
+
+
+class _Source(dict[str, str]):
+    observed_ns: int
+    trace: tuple[int, int, int] | None = None
+    resource: tuple[str, dict] | None = None
+    scope: tuple[str, str, str, dict] | None = None
+    span_event: bool | None = None
+    dropped_attributes = 0
+
+
+def _current_span():
+    return get_current_span().get_span_context() if get_current_span else None
 
 
 _fields: ContextVar[dict[str, str]] = ContextVar("monotelemetry.context")
@@ -60,21 +79,34 @@ def event(name: str, /, **body: Any) -> None:
 
 
 def _emit(
-    name: str, body: dict[str, Any], source: dict[str, str], timestamp_ns: int | None = None
+    name: str,
+    body: dict[str, Any],
+    source: dict[str, str],
+    timestamp_ns: int | None = None,
+    *,
+    span=None,
 ) -> None:
     config = _config
     if config is None or _delivering.get():
         return
     configured, sink = config
-    if timestamp_ns is None:
-        timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    else:
-        seconds, nanos = divmod(timestamp_ns, 1_000_000_000)
-        instant = datetime.fromtimestamp(seconds, timezone.utc)
-        timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
-    record = Event(
-        time=timestamp, name=name, source={**configured, **source}, context=context(), body=body
+    origin = source if isinstance(source, _Source) else _Source(source)
+    for key, value in configured.items():
+        origin.setdefault(key, value)
+    origin.observed_ns = time_ns()
+    seconds, nanos = divmod(
+        origin.observed_ns if timestamp_ns is None else timestamp_ns, 1_000_000_000
     )
+    instant = datetime.fromtimestamp(seconds, timezone.utc)
+    timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
+    fields = context()
+    identity = span if span is not None else _current_span()
+    if identity and identity.is_valid:
+        origin.trace = identity.trace_id, identity.span_id, identity.trace_flags
+        if span is not None:
+            fields.setdefault("trace_id", f"{identity.trace_id:032x}")
+            fields.setdefault("span_id", f"{identity.span_id:016x}")
+    record = Event(time=timestamp, name=name, source=origin, context=fields, body=body)
     token = _delivering.set(True)
     try:
         sink(record)

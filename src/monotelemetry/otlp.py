@@ -2,9 +2,12 @@ import atexit
 import logging
 import os
 import threading
+from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from datetime import datetime
+from itertools import groupby
 from queue import Empty, Full, Queue
+from time import time_ns
 from typing import ClassVar
 
 import httpx
@@ -12,16 +15,22 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
 )
-from opentelemetry.proto.common.v1.common_pb2 import AnyValue, ArrayValue, KeyValue, KeyValueList
+from opentelemetry.proto.common.v1.common_pb2 import (
+    AnyValue,
+    ArrayValue,
+    InstrumentationScope,
+    KeyValue,
+    KeyValueList,
+)
 from opentelemetry.proto.logs.v1.logs_pb2 import (
     SEVERITY_NUMBER_FATAL4,
     SEVERITY_NUMBER_TRACE,
     LogRecord,
     SeverityNumber,
 )
-from opentelemetry.trace import get_current_span
+from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 
-from ._core import Event, _delivering
+from ._core import Event, _delivering, _Source
 from .logging import _LogBody
 
 _RESOURCE_KEYS = {
@@ -30,6 +39,13 @@ _RESOURCE_KEYS = {
     "instance_id": "service.instance.id",
     "env": "deployment.environment.name",
     "region": "cloud.region",
+    "zone": "cloud.availability_zone",
+    "host": "host.name",
+    "process_id": "process.pid",
+    "cluster": "k8s.cluster.name",
+    "namespace": "k8s.namespace.name",
+    "pod": "k8s.pod.name",
+    "container": "k8s.container.name",
 }
 
 
@@ -42,7 +58,9 @@ def _value(value) -> AnyValue:
         return AnyValue(int_value=value)
     if isinstance(value, float):
         return AnyValue(double_value=value)
-    if isinstance(value, dict):
+    if isinstance(value, bytes):
+        return AnyValue(bytes_value=value)
+    if isinstance(value, Mapping):
         return AnyValue(kvlist_value=KeyValueList(values=_attributes(value)))
     if isinstance(value, (list, tuple)):
         return AnyValue(array_value=ArrayValue(values=[_value(v) for v in value]))
@@ -53,30 +71,93 @@ def _attributes(fields):
     return [KeyValue(key=key, value=_value(value)) for key, value in fields.items()]
 
 
+def _positive_int(value: str) -> int | None:
+    if len(value) <= 19 and value.isascii() and value.isdecimal():
+        number = int(value)
+        if 0 < number < 2**63:
+            return number
+    return None
+
+
+def _resource(source):
+    resource = {}
+    for key, mapped in _RESOURCE_KEYS.items():
+        value = source.get(mapped, source.get(key))
+        if not value:
+            continue
+        if mapped == "process.pid":
+            if pid := _positive_int(value):
+                resource[mapped] = pid
+        elif key == "env" and mapped not in source and value == "prod":
+            resource[mapped] = "production"
+        else:
+            resource[mapped] = value
+    schema = ""
+    if isinstance(source, _Source) and source.resource:
+        schema, attributes = source.resource
+        for key, value in attributes.items():
+            if (
+                key == "service.name"
+                and key in resource
+                and str(value).partition(":")[0] == "unknown_service"
+            ):
+                continue
+            resource[key] = value
+    return Resource(attributes=_attributes(resource)), schema
+
+
 def _encode(event: Event):
-    source = event["source"].copy()
+    source = event["source"]
+    origin = source if isinstance(source, _Source) else None
+    body = event["body"]
     attrs: dict[str, object] = {
-        "mtel.body": event["body"],
-        "mtel.source": event["source"],
+        "mtel.body": body,
+        "mtel.source": source,
         "mtel.context": event["context"],
     }
-    source.pop("component", None)
-    if "location" in source:
-        path, _, line = source.pop("location").rpartition(":")
-        attrs["code.file.path"] = path
-        attrs["code.line.number"] = int(line)
-    for key, mapped in _RESOURCE_KEYS.items():
-        if key in source and mapped not in source:
-            source[mapped] = source.pop(key)
-    resource = tuple(sorted(source.items()))
+    scope = InstrumentationScope(name="monotelemetry")
+    schema = ""
+    if origin is not None and origin.scope:
+        name, version, schema, scope_attrs = origin.scope
+        scope = InstrumentationScope(
+            name=name, version=version, attributes=_attributes(scope_attrs)
+        )
+    if origin is not None and origin.span_event is not None:
+        original = body if origin.span_event else body.get("attributes", {})
+        if isinstance(original, Mapping):
+            for key, value in original.items():
+                attrs.setdefault(key, value)
+    path, _, line = source.get("location", "").rpartition(":")
+    _, colon, suffix = path.rpartition(":")
+    ambiguous = colon and (not suffix or suffix.isdecimal())
+    if path.strip() and not ambiguous and (number := _positive_int(line)):
+        attrs.setdefault("code.file.path", path)
+        attrs.setdefault("code.line.number", number)
+    if isinstance(body, _LogBody):
+        scope.name = source.get("component") or "monotelemetry"
+        if body.pathname and "code.file.path" in attrs:
+            attrs["code.file.path"] = body.pathname
+        if body.function and not body.function.startswith("<"):
+            attrs["code.function.name"] = body.function
+        if isinstance(body.get("stack_info"), str):
+            attrs["code.stacktrace"] = body["stack_info"]
+        if body.has_exception:
+            for key, mapped in (
+                ("exc_type", "exception.type"),
+                ("exc_message", "exception.message"),
+                ("exception", "exception.stacktrace"),
+            ):
+                if isinstance(body.get(key), str):
+                    attrs[mapped] = body[key]
     whole, _, fraction = event["time"].removesuffix("Z").partition(".")
     timestamp = datetime.fromisoformat(whole + "+00:00")
     record = LogRecord(
         time_unix_nano=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction.ljust(9, "0")),
+        observed_time_unix_nano=origin.observed_ns if origin is not None else time_ns(),
         event_name=event["name"],
         attributes=_attributes(attrs),
+        dropped_attributes_count=origin.dropped_attributes if origin is not None else 0,
     )
-    body = event["body"]
     if isinstance(body, _LogBody):
         level = body.get("levelno")
         label = body.get("levelname")
@@ -90,12 +171,12 @@ def _encode(event: Event):
             record.severity_text = label
         if isinstance(message := body.get("message"), str):
             record.body.string_value = message
-    span = get_current_span().get_span_context()
-    if span.is_valid:
-        record.trace_id = span.trace_id.to_bytes(16, "big")
-        record.span_id = span.span_id.to_bytes(8, "big")
-        record.flags = span.trace_flags & 0xFF
-    return resource, record
+    if origin is not None and origin.trace:
+        trace_id, span_id, flags = origin.trace
+        record.trace_id = trace_id.to_bytes(16, "big")
+        record.span_id = span_id.to_bytes(8, "big")
+        record.flags = flags & 0xFF
+    return _resource(source), (scope, schema), record
 
 
 class OTLP(AbstractContextManager):
@@ -189,15 +270,11 @@ class OTLP(AbstractContextManager):
 
     def _export(self, batch) -> None:
         request = ExportLogsServiceRequest()
-        groups = {}
-        for source, record in batch:
-            if source not in groups:
-                group = request.resource_logs.add()
-                group.resource.attributes.extend(_attributes(dict(source)))
-                scope = group.scope_logs.add()
-                scope.scope.name = "monotelemetry"
-                groups[source] = scope.log_records
-            groups[source].append(record)
+        for (resource, schema), group in groupby(batch, key=lambda row: row[0]):
+            target = request.resource_logs.add(resource=resource, schema_url=schema)
+            for (scope, scope_schema), items in groupby(group, key=lambda row: row[1]):
+                stream = target.scope_logs.add(scope=scope, schema_url=scope_schema)
+                stream.log_records.extend(item[2] for item in items)
         response = self._client.post(
             self._endpoint,
             content=request.SerializeToString(),

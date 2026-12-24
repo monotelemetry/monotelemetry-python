@@ -1,39 +1,44 @@
 import logging
 import os
 
-from ._core import _activate, _delivering, _emit, context
+from ._core import _current_span, _delivering, _emit
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
 
 class _LogBody(dict):
-    __slots__ = ()
+    pathname: str
+    function: str | None
+    has_exception: bool
 
 
 class LoggingHandler(logging.Handler):
-    def __init__(self, level: int | str = logging.NOTSET):
-        super().__init__(level)
-        try:
-            from opentelemetry.trace import get_current_span
-        except ImportError:
-            self._current_span = None
-        else:
-            self._current_span = get_current_span
-
     def emit(self, record: logging.LogRecord) -> None:
         if _delivering.get():
             return
         try:
-            body = {k: v for k, v in vars(record).items() if k not in _STANDARD}
+            body = _LogBody((k, v) for k, v in vars(record).items() if k not in _STANDARD)
             if isinstance(body.get("extra"), dict):
-                body = {**body.pop("extra"), **body}
+                for key, value in body.pop("extra").items():
+                    body.setdefault(key, value)
+            body.pathname = record.pathname
+            body.function = record.funcName
+            body.has_exception = bool(record.exc_info and record.exc_info[1] is not None)
             name = body.pop("event_name", None)
             if not isinstance(name, str) or not name:
                 name = "log.record"
             body["message"] = record.getMessage()
             body["levelname"] = record.levelname
             body["levelno"] = record.levelno
-            if record.exc_info:
+            if record.exc_info and record.exc_info[1] is not None:
+                exc = record.exc_info[1]
+                cls = type(exc)
+                body["exc_type"] = (
+                    cls.__qualname__
+                    if cls.__module__ == "builtins"
+                    else f"{cls.__module__}.{cls.__qualname__}"
+                )
+                body["exc_message"] = str(exc)
                 body["exception"] = logging.Formatter().formatException(record.exc_info)
             elif record.exc_text:
                 body["exception"] = record.exc_text
@@ -43,13 +48,6 @@ class LoggingHandler(logging.Handler):
                 "component": record.name,
                 "location": f"{os.path.basename(record.pathname)}:{record.lineno}",
             }
-            identity = self._current_span().get_span_context() if self._current_span else None
-            timestamp = int(record.created * 1_000_000_000)
-            fields = context()
-            if identity and identity.is_valid:
-                fields.setdefault("trace_id", f"{identity.trace_id:032x}")
-                fields.setdefault("span_id", f"{identity.span_id:016x}")
-            with _activate(fields):
-                _emit(name, _LogBody(body), source, timestamp)
+            _emit(name, body, source, int(record.created * 1_000_000_000), span=_current_span())
         except (LookupError, OSError, OverflowError, TypeError, ValueError):
             self.handleError(record)

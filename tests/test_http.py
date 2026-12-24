@@ -4,9 +4,11 @@ import logging
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from inspect import signature
 
 import httpx
 import requests
@@ -21,7 +23,8 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
 )
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.trace import (
     Link,
     NonRecordingSpan,
@@ -30,6 +33,7 @@ from opentelemetry.trace import (
     Status,
     StatusCode,
     TraceFlags,
+    TraceState,
     use_span,
 )
 from werkzeug.serving import make_server
@@ -283,13 +287,15 @@ def test_flask_stream_and_custom_otlp_path():
 
 
 @contextmanager
-def collect_logs():
+def collect_logs(resources=None):
     collector = FastAPI()
     records = []
 
     @collector.post("/v1/logs")
     async def ingest(request: Request):
         payload = ExportLogsServiceRequest.FromString(await request.body())
+        if resources is not None:
+            resources.extend(payload.resource_logs)
         for group in payload.resource_logs:
             for stream in group.scope_logs:
                 records.extend(stream.log_records)
@@ -611,3 +617,276 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
             assert link["trace_id"].string_value == records[0].trace_id.hex()
             assert link["span_id"].string_value == records[0].span_id.hex()
             assert fields(link["attributes"])["rel"].string_value == "request"
+
+
+def test_buffered_events_keep_their_original_trace_and_observation_time():
+    captured = []
+    original = SpanContext(123, 17, True, TraceFlags(3))
+    unrelated = SpanContext(321, 71, False, TraceFlags(1))
+    local = {"trace_id": "domain-trace", "span_id": "domain-span"}
+    payload = {
+        "error.type": "rejected",
+        "exception.type": "ValueError",
+        "trace_id": "own",
+        "span_id": "own",
+    }
+    mtel.init("comments", sink=captured.append)
+    before = time.time_ns()
+    with mtel.scope(**local), capture_logger("comments.delay", mtel.LoggingHandler()) as logger:
+        with use_span(NonRecordingSpan(original)):
+            mtel.event("exception", **payload)
+            logger.exception("recorded outside an exception")
+        mtel.event("log.record", **payload)
+    after = time.time_ns()
+    with collect_logs() as (records, sink):
+
+        def export():
+            with use_span(NonRecordingSpan(unrelated)):
+                for event in deepcopy(captured):
+                    sink(event)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(export).result()
+    assert [r.event_name for r in records] == ["exception", "log.record", "log.record"]
+    for index, record in enumerate(records):
+        assert before <= record.observed_time_unix_nano <= after
+        attrs = {item.key: item.value for item in record.attributes}
+        assert (
+            not {
+                "error.type",
+                "exception.type",
+                "exception.message",
+                "exception.stacktrace",
+                "trace_id",
+                "span_id",
+            }
+            & attrs.keys()
+        )
+        assert {k: v.string_value for k, v in fields(attrs["mtel.context"]).items()} == local
+        if index != 1:
+            assert {k: v.string_value for k, v in fields(attrs["mtel.body"]).items()} == payload
+        if index == 2:
+            assert not record.trace_id and not record.span_id and not record.flags
+        else:
+            assert record.trace_id.hex() == f"{original.trace_id:032x}"
+            assert record.span_id.hex() == f"{original.span_id:016x}"
+            assert record.flags == 3
+
+
+def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
+    resources = []
+    handler = mtel.LoggingHandler()
+    handle = loguru.add(handler, format="{message}")
+    try:
+        with (
+            collect_logs(resources) as (records, _),
+            capture_logger("comments.errors", handler) as logger,
+        ):
+            try:
+                raise ValueError("invalid comment\nC9")
+            except ValueError:
+                logger.exception("Could not save %s", "C9", stack_info=True)
+                loguru.opt(exception=True).error("Could not save {}", "C9")
+            logger.error(
+                "No exception",
+                extra={"exc_type": "custom", "exc_message": "note", "exception": "text"},
+            )
+            logger.error("Declined", extra={"error.type": "rejected", "private": "value"})
+    finally:
+        loguru.remove(handle)
+    scopes = [
+        stream.scope.name
+        for group in resources
+        for stream in group.scope_logs
+        for _ in stream.log_records
+    ]
+    assert scopes == ["comments.errors", __name__, "comments.errors", "comments.errors"]
+    for i, record in enumerate(records):
+        attrs = {item.key: item.value for item in record.attributes}
+        assert (
+            attrs["code.function.name"].string_value
+            == test_python_exceptions_keep_tracebacks_and_instrumentation_scopes.__name__
+        )
+        assert attrs["code.file.path"].string_value == __file__
+        assert attrs["code.line.number"].int_value > 0
+        body = fields(attrs["mtel.body"])
+        if i < 2:
+            assert (
+                attrs["exception.type"].string_value
+                == body["exc_type"].string_value
+                == "ValueError"
+            )
+            assert (
+                attrs["exception.message"].string_value
+                == body["exc_message"].string_value
+                == "invalid comment\nC9"
+            )
+            assert attrs["exception.stacktrace"].string_value == body["exception"].string_value
+            assert "ValueError: invalid comment\nC9" in body["exception"].string_value
+        else:
+            assert not any(key.startswith("exception.") for key in attrs)
+        if i == 0:
+            assert attrs["code.stacktrace"].string_value == body["stack_info"].string_value
+        assert "error.type" not in attrs
+        if i == 3:
+            assert body["error.type"].string_value == "rejected"
+            assert "private" not in attrs
+
+
+def test_resource_aliases_and_colon_separated_locations():
+    captured = []
+    mtel.init(
+        "comments",
+        sink=captured.append,
+        version="2",
+        instance_id="i1",
+        env="prod",
+        region="eu",
+        zone="w1",
+        host="node",
+        process_id="173",
+        cluster="cluster",
+        namespace="ns",
+        pod="p1",
+        container="web",
+        additional="source-only",
+    )
+    for path in [
+        r"C:\projects\comments.py:42",
+        "invalid",
+        ":10",
+        "script.py:0",
+        "script.py:7:9",
+        "script.py::7",
+        "file:-1",
+        "path:99x",
+        "file:18446744073709551616",
+    ]:
+        mtel.event("comment.saved")
+        captured[-1]["source"]["location"] = path
+    mtel.init(
+        "comments",
+        sink=captured.append,
+        env="staging",
+        process_id="unknown",
+        **{"deployment.environment.name": "prod"},
+    )
+    mtel.event("comment.saved")
+    captured[-1]["source"]["location"] = "unavailable"
+    resources = []
+    with collect_logs(resources) as (records, sink):
+        for event in captured:
+            sink(event)
+    assert len(records) == len(captured)
+    attrs = {item.key: item.value for item in resources[0].resource.attributes}
+    assert attrs.pop("process.pid").int_value == 173
+    assert {k: v.string_value for k, v in attrs.items()} == {
+        "service.name": "comments",
+        "service.version": "2",
+        "service.instance.id": "i1",
+        "deployment.environment.name": "production",
+        "cloud.region": "eu",
+        "cloud.availability_zone": "w1",
+        "host.name": "node",
+        "k8s.cluster.name": "cluster",
+        "k8s.namespace.name": "ns",
+        "k8s.pod.name": "p1",
+        "k8s.container.name": "web",
+    }
+    explicit = {item.key: item.value for item in resources[-1].resource.attributes}
+    assert "process.pid" not in explicit
+    assert explicit["deployment.environment.name"].string_value == "prod"
+    for index, (event, record) in enumerate(zip(captured, records, strict=True)):
+        attrs = {item.key: item.value for item in record.attributes}
+        assert {k: v.string_value for k, v in fields(attrs["mtel.source"]).items()} == event[
+            "source"
+        ]
+        if index == 0:
+            assert attrs["code.file.path"].string_value == r"C:\projects\comments.py"
+            assert attrs["code.line.number"].int_value == 42
+        else:
+            assert not {"code.file.path", "code.line.number"} & attrs.keys()
+
+
+def test_native_spans_keep_scope_resource_and_original_attributes_after_buffering():
+    resource = Resource(
+        {"service.name": "existing", "process.pid": 42, "tags": ["a", "b"]},
+        schema_url="https://schemas.test/resource",
+    )
+    provider = TracerProvider(resource=resource, span_limits=SpanLimits(max_events=1, max_links=1))
+    provider.add_span_processor(SpanEventProcessor())
+    options = (
+        {"attributes": {"instrumented": True}}
+        if "attributes" in signature(provider.get_tracer).parameters
+        else {}
+    )
+    tracer = provider.get_tracer(
+        "comments.storage", "2.0", schema_url="https://schemas.test/trace", **options
+    )
+    parent = SpanContext(321, 71, True, TraceFlags(3), TraceState([("vendor", "ok")]))
+    linked = SpanContext(12, 33, True, TraceFlags(3), TraceState([("upstream", "one")]))
+    captured = []
+    mtel.init("comments", sink=captured.append, host="node", process_id="99")
+    with (
+        use_span(NonRecordingSpan(parent)),
+        tracer.start_as_current_span(
+            "write",
+            links=[Link(linked), Link(linked)],
+            attributes={
+                "db.system.name": "postgresql",
+                "http.response.status_code": 500,
+                "mtel.body": "original",
+            },
+        ) as span,
+    ):
+        span.add_event("evicted")
+        span.record_exception(
+            ValueError("invalid"), attributes={"mtel.context": "original", "cache.hit": False}
+        )
+        span.set_attribute("error.type", "failed_write")
+        span.set_status(Status(StatusCode.ERROR))
+    provider.shutdown()
+    resources = []
+    with collect_logs(resources) as (records, sink), ThreadPoolExecutor(max_workers=1) as pool:
+        list(pool.map(sink, deepcopy(captured)))
+    assert [record.event_name for record in records] == ["span.started", "exception", "span.ended"]
+    for group in resources:
+        attrs = {item.key: item.value for item in group.resource.attributes}
+        assert group.schema_url == "https://schemas.test/resource"
+        assert attrs["service.name"].string_value == "existing"
+        assert attrs["process.pid"].int_value == 42
+        assert attrs["host.name"].string_value == "node"
+        assert [v.string_value for v in attrs["tags"].array_value.values] == ["a", "b"]
+        for stream in group.scope_logs:
+            assert stream.scope.name == "comments.storage"
+            assert stream.scope.version == "2.0"
+            assert stream.schema_url == "https://schemas.test/trace"
+            if options:
+                assert stream.scope.attributes[0].value.bool_value
+    for record in records:
+        attrs = {item.key: item.value for item in record.attributes}
+        assert len(attrs) == len(record.attributes)
+        assert fields(attrs["mtel.source"])["service"].string_value == "comments"
+        assert record.trace_id.hex() == f"{parent.trace_id:032x}"
+        assert record.span_id.hex() == f"{span.get_span_context().span_id:016x}"
+        assert record.flags == span.get_span_context().trace_flags
+        body = fields(attrs["mtel.body"])
+        if record.event_name == "exception":
+            assert "error.type" not in attrs
+            for key in ("exception.type", "exception.message", "exception.stacktrace", "cache.hit"):
+                assert attrs[key] == body[key]
+            assert body["mtel.context"].string_value == "original"
+            assert fields(attrs["mtel.context"])["span_id"].string_value == record.span_id.hex()
+            continue
+        assert attrs["db.system.name"].string_value == "postgresql"
+        assert attrs["http.response.status_code"].int_value == 500
+        assert fields(body["attributes"])["mtel.body"].string_value == "original"
+        assert body["trace_state"].string_value == "vendor=ok"
+        if record.event_name == "span.ended":
+            assert attrs["error.type"].string_value == "failed_write"
+            assert (
+                body["dropped_links_count"].int_value == body["dropped_events_count"].int_value == 1
+            )
+            link = fields(body["links"].array_value.values[0])
+            assert link["trace_flags"].int_value == 3
+            assert link["trace_state"].string_value == "upstream=one"
