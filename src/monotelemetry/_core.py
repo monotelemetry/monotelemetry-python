@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -39,10 +40,15 @@ def _current_span():
 _fields: ContextVar[dict[str, str]] = ContextVar("monotelemetry.context")
 _delivering = ContextVar("monotelemetry.delivering", default=False)
 _config: tuple[dict[str, str], Callable[[Event], None]] | None = None
+_stdout_lock = threading.Lock()
 
 
 def _stdout(record: Event) -> None:
-    print(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+    line = json.dumps(
+        record, default=str, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    )
+    with _stdout_lock:
+        sys.stdout.write(line + "\n")
 
 
 def init(service: str, *, sink: Callable[[Event], None] = _stdout, **source: str) -> None:

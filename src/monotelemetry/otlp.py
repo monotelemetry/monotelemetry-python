@@ -9,6 +9,7 @@ from itertools import groupby
 from queue import Empty, Full, Queue
 from time import time_ns
 from typing import ClassVar
+from urllib.parse import unquote
 
 import httpx
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
@@ -68,7 +69,7 @@ def _value(value) -> AnyValue:
 
 
 def _attributes(fields):
-    return [KeyValue(key=key, value=_value(value)) for key, value in fields.items()]
+    return [KeyValue(key=str(key), value=_value(value)) for key, value in fields.items()]
 
 
 def _positive_int(value: str) -> int | None:
@@ -149,10 +150,13 @@ def _encode(event: Event):
             ):
                 if isinstance(body.get(key), str):
                     attrs[mapped] = body[key]
-    whole, _, fraction = event["time"].removesuffix("Z").partition(".")
-    timestamp = datetime.fromisoformat(whole + "+00:00")
+    instant = event["time"]
+    if instant.endswith(("Z", "z")):
+        instant = instant[:-1] + "+00:00"
+    whole, _, fraction = instant[:-6].partition(".")
+    timestamp = datetime.fromisoformat(whole + instant[-6:])
     record = LogRecord(
-        time_unix_nano=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction.ljust(9, "0")),
+        time_unix_nano=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
         observed_time_unix_nano=origin.observed_ns if origin is not None else time_ns(),
         event_name=event["name"],
         attributes=_attributes(attrs),
@@ -183,16 +187,27 @@ class OTLP(AbstractContextManager):
     _live: ClassVar[set["OTLP"]] = set()
 
     def __init__(self, endpoint: str | None = None, *, headers=None):
-        endpoint = (
-            endpoint
-            or os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-            or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-            or "http://localhost:4318"
-        )
+        explicit = endpoint is not None
+        logs_url = os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+        if endpoint is None:
+            endpoint = (
+                logs_url or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "http://localhost:4318"
+            )
+            if headers is None:
+                raw = os.getenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS") or os.getenv(
+                    "OTEL_EXPORTER_OTLP_HEADERS", ""
+                )
+                headers = {}
+                for pair in raw.split(","):
+                    key, sep, value = pair.partition("=")
+                    if sep and key.strip():
+                        headers[key.strip()] = unquote(value.strip())
         url = httpx.URL(endpoint if "://" in endpoint else f"http://{endpoint}")
         if url.scheme not in {"http", "https"} or not url.host:
             raise ValueError("Expected an HTTP OTLP endpoint")
-        self._endpoint = url.copy_with(path="/v1/logs") if url.path == "/" else url
+        if (explicit and url.path == "/") or (not explicit and not logs_url):
+            url = url.copy_with(path=url.path.rstrip("/") + "/v1/logs")
+        self._endpoint = url
         self._headers = httpx.Headers(headers)
         self._closed = False
         self._reset()

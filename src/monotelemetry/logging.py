@@ -24,7 +24,7 @@ class LoggingHandler(logging.Handler):
             body.pathname = record.pathname
             body.function = record.funcName
             body.has_exception = bool(record.exc_info and record.exc_info[1] is not None)
-            name = body.pop("event_name", None)
+            name = body.get("event_name")
             if not isinstance(name, str) or not name:
                 name = "log.record"
             body["message"] = record.getMessage()

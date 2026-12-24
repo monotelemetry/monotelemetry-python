@@ -7,8 +7,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from inspect import signature
+from uuid import UUID
 
 import httpx
 import requests
@@ -394,6 +396,7 @@ def test_python_logging_and_loguru_to_otlp():
             assert body["levelno"].int_value == logging.WARNING
             assert "level" not in body
             assert body["attempt"].int_value == 2
+            assert body["event_name"].string_value == "comment.hidden"
         elif record.event_name == "log.record":
             assert record.body.string_value == "Restored"
             assert record.severity_text == "INFO"
@@ -482,6 +485,7 @@ def test_buffered_logging_preserves_native_levels_and_user_fields():
         assert event["name"] == record.event_name == "comment.accepted"
         assert event["body"] == {
             "message": f"Accepted {level}",
+            "event_name": "comment.accepted",
             "level": "editor",
             "levelname": logging.getLevelName(level),
             "levelno": level,
@@ -676,7 +680,7 @@ def test_buffered_events_keep_their_original_trace_and_observation_time():
 def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
     resources = []
     handler = mtel.LoggingHandler()
-    handle = loguru.add(handler, format="{message}")
+    handle = loguru.add(handler, format=lambda _: "{message}")
     try:
         with (
             collect_logs(resources) as (records, _),
@@ -711,6 +715,7 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
         assert attrs["code.line.number"].int_value > 0
         body = fields(attrs["mtel.body"])
         if i < 2:
+            assert record.body.string_value == "Could not save C9"
             assert (
                 attrs["exception.type"].string_value
                 == body["exc_type"].string_value
@@ -890,3 +895,78 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
             link = fields(body["links"].array_value.values[0])
             assert link["trace_flags"].int_value == 3
             assert link["trace_state"].string_value == "upstream=one"
+
+
+def test_json_lines_from_concurrent_publishers(capsys):
+    mtel.init("comments")
+
+    def publish(i):
+        with mtel.scope(comment_id=f"C{i}"):
+            mtel.event("comment.posted", author=UUID(int=i), weight=Decimal("0.125"))
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        list(workers.map(publish, range(64)))
+    rows = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 64
+    for row in rows:
+        idx = int(row["context"]["comment_id"][1:])
+        assert row["body"] == {"author": str(UUID(int=idx)), "weight": "0.125"}
+
+
+def test_otlp_environment_paths_and_headers(monkeypatch):
+    app = FastAPI()
+    received = []
+
+    @app.post("/{path:path}")
+    async def ingest(request: Request, path: str):
+        received.append((request.url.path, request.headers.get("x-workspace")))
+        return HTTPResponse(media_type="application/x-protobuf")
+
+    with serve(app) as base:
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", raising=False)
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", raising=False)
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", base + "/otlp/")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-workspace=project%20alpha")
+        with OTLP() as sink:
+            mtel.init("comments", sink=sink)
+            mtel.event("comment.posted")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", base)
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-workspace=project%2Bbeta")
+        with OTLP() as sink:
+            mtel.init("comments", sink=sink)
+            mtel.event("comment.replied")
+        with OTLP(base + "/ingest", headers={"x-workspace": "custom"}) as sink:
+            mtel.init("comments", sink=sink)
+            mtel.event("comment.hidden")
+        with OTLP(base) as sink:
+            mtel.init("comments", sink=sink)
+            mtel.event("comment.deleted")
+    assert received == [
+        ("/otlp/v1/logs", "project alpha"),
+        ("/", "project+beta"),
+        ("/ingest", "custom"),
+        ("/v1/logs", None),
+    ]
+
+
+def test_replayed_events_with_rfc3339_offsets():
+    with collect_logs() as (records, sink):
+        for timestamp in (
+            "2026-01-01T08:00:00.123456789+08:00",
+            "2025-12-31T19:00:00.1234567892-05:00",
+            "2026-01-01T00:00:00.123456789z",
+            "2026-01-01T00:00:00Z",
+        ):
+            sink(
+                {
+                    "time": timestamp,
+                    "name": "comment.imported",
+                    "source": {"service": "comments"},
+                    "context": {},
+                    "body": {"counts": {1: 5}},
+                }
+            )
+    assert [r.time_unix_nano for r in records] == [1767225600123456789] * 3 + [1767225600000000000]
+    for record in records:
+        attrs = {item.key: item.value for item in record.attributes}
+        assert fields(fields(attrs["mtel.body"])["counts"])["1"].int_value == 5
