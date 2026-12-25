@@ -62,5 +62,5 @@ class LoggingHandler(logging.Handler):
                 int(record.created * 1_000_000_000),
                 span=_current_span(),
             )
-        except (LookupError, OSError, OverflowError, TypeError, ValueError):
+        except (LookupError, OSError, OverflowError, RuntimeError, TypeError, ValueError):
             self.handleError(record)

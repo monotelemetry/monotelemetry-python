@@ -196,3 +196,37 @@ def test_failing_sink_does_not_mutate_or_interrupt_siblings():
 
     mtel.Emitter("app", sink=mtel.MultiSink(fail, captured.append)).event("posted", ids=[1])
     assert captured[0]["body"] == {"ids": [1]}
+
+
+def test_broken_filter_and_diagnostic_handler_preserve_other_outputs(monkeypatch):
+    def broken(*args):
+        raise RuntimeError("offline")
+
+    diagnostics = logging.getLogger("monotelemetry._core")
+    monkeypatch.setattr(diagnostics, "handlers", [logging.Handler()])
+    monkeypatch.setattr(diagnostics.handlers[0], "emit", broken)
+    captured = []
+    mtel.init(
+        "files",
+        sink=mtel.MultiSink(mtel.NameFilterSink(broken, broken), broken, captured.append),
+    )
+    mtel.event("file.uploaded")
+    logger = logging.getLogger("worker")
+    monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
+    logger.warning("retry")
+    assert [row["name"] for row in captured] == ["file.uploaded", "log"]
+
+
+def test_log_capture_handles_formatter_errors(monkeypatch):
+    class Invalid:
+        def __str__(self):
+            raise RuntimeError("format failed")
+
+    captured = []
+    mtel.init("files", sink=captured.append)
+    logger = logging.getLogger("worker")
+    monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    logger.warning("upload %s", Invalid())
+    logger.warning("done")
+    assert [row["body"]["message"] for row in captured] == ["done"]

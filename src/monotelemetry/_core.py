@@ -4,7 +4,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -58,7 +58,9 @@ class MultiSink:
         self._sinks = sinks
 
     def enabled(self, name: str) -> bool:
-        return any(_enabled(sink, name) for sink in self._sinks)
+        with suppress(Exception):
+            return any(_enabled(sink, name) for sink in self._sinks)
+        return True
 
     def __call__(self, event: Event) -> None:
         for sink in self._sinks:
@@ -66,9 +68,10 @@ class MultiSink:
                 if _enabled(sink, event["name"]):
                     sink(deepcopy(event))
             except Exception:
-                logging.getLogger(__name__).exception(
-                    "Could not deliver MonoTelemetry event %s", event["name"]
-                )
+                with suppress(Exception):
+                    logging.getLogger(__name__).exception(
+                        "Could not deliver MonoTelemetry event %s", event["name"]
+                    )
 
 
 class NameFilterSink:
@@ -201,6 +204,7 @@ def _emit(
         record = Event(time=timestamp, name=name, body=body, source=origin, context=fields)
         emitter._sink(record)
     except Exception:
-        logging.getLogger(__name__).exception("Could not deliver MonoTelemetry event %s", name)
+        with suppress(Exception):
+            logging.getLogger(__name__).exception("Could not deliver MonoTelemetry event %s", name)
     finally:
         _delivering.reset(token)
