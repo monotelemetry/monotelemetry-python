@@ -189,8 +189,7 @@ def _emit(
                 component = os.path.splitext(file)[0]
             source = {"component": component, "location": f"{file}:{frame.f_lineno}"}
         origin = source if isinstance(source, _Source) else _Source(source)
-        for key, value in emitter._source.items():
-            origin.setdefault(key, value)
+        origin.update(emitter._source)
         origin.observed_ns = time_ns()
         seconds, nanos = divmod(
             origin.observed_ns if timestamp_ns is None else timestamp_ns, 1_000_000_000

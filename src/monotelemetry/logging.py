@@ -10,7 +10,8 @@ _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"m
 class _LogBody(dict):
     pathname: str
     function: str | None
-    has_exception: bool
+    overrides: dict
+    generated: set[str]
 
 
 class LoggingHandler(logging.Handler):
@@ -22,9 +23,8 @@ class LoggingHandler(logging.Handler):
             body = _LogBody(
                 message=record.getMessage(), levelname=record.levelname, levelno=record.levelno
             )
-            body.pathname = record.pathname
+            body.pathname = "" if "location" in emitter._source else record.pathname
             body.function = record.funcName
-            body.has_exception = bool(record.exc_info and record.exc_info[1] is not None)
             if record.exc_info and record.exc_info[1] is not None:
                 exc = record.exc_info[1]
                 cls = type(exc)
@@ -41,21 +41,10 @@ class LoggingHandler(logging.Handler):
                 body["stack_info"] = record.stack_info
             fields = {k: v for k, v in vars(record).items() if k not in _STANDARD}
             nested = fields.pop("extra") if isinstance(fields.get("extra"), dict) else {}
-            conflicts = {}
-            for key, value in fields.items():
-                if key in body:
-                    conflicts[key] = value
-                else:
-                    body[key] = value
-            for key, value in nested.items():
-                if key in body or key in {"extra", "stack_info", "exc_text"}:
-                    conflicts[key] = value
-                else:
-                    body[key] = value
-            if conflicts:
-                if "extra" in body:
-                    conflicts["extra"] = body["extra"]
-                body["extra"] = conflicts
+            fields = {**nested, **fields}
+            body.generated = body.keys() - fields.keys()
+            body.overrides = {key: body[key] for key in body if key in fields}
+            body.update(fields)
             name = body.get("event_name")
             if isinstance(name, str) and name:
                 del body["event_name"]

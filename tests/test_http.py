@@ -56,14 +56,11 @@ else:
 
 @contextmanager
 def otlp_sink(endpoint=None, headers=None):
-    provider = LoggerProvider(resource=Resource({}), shutdown_on_exit=False)
-    provider.add_log_record_processor(
-        BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, headers=headers))
-    )
+    processor = BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, headers=headers))
     try:
-        yield OpenTelemetrySink(provider)
+        yield OpenTelemetrySink.from_processor(processor)
     finally:
-        provider.shutdown()
+        processor.shutdown()
 
 
 @contextmanager
@@ -154,20 +151,10 @@ def test_notifications_to_otlp(monkeypatch):
     maps_by_event = []
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
-        assert len(record.attributes) == 5
-        assert set(attrs) == {
-            "body",
-            "context",
-            "source",
-            "code.file.path",
-            "code.line.number",
-        }
+        assert len(record.attributes) == len(attrs)
         assert attrs["code.file.path"].string_value == "test_http.py"
         assert attrs["code.line.number"].int_value > 0
-        maps = {}
-        for field in ("body", "context", "source"):
-            assert attrs[field].WhichOneof("value") == "kvlist_value"
-            maps[field] = {item.key: item.value for item in attrs[field].kvlist_value.values}
+        maps = {field: group_fields(attrs, field) for field in ("body", "context", "source")}
         source = maps["source"]
         assert set(source) == {"component"}
         assert source["component"].string_value.endswith("test_http")
@@ -303,7 +290,7 @@ def test_flask_stream_and_custom_otlp_path():
 
     assert [r.event_name for r in records] == ["comment.sent"]
     attrs = {item.key: item.value for item in records[0].attributes}
-    context = {item.key: item.value for item in attrs["context"].kvlist_value.values}
+    context = group_fields(attrs, "context")
     assert context["post_id"].string_value == "P42"
 
 
@@ -358,10 +345,14 @@ def test_otlp_correlates_only_with_an_active_valid_span():
         }
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
-        context = {
-            item.key: item.value.string_value for item in attrs["context"].kvlist_value.values
-        }
+        context = {k: v.string_value for k, v in group_fields(attrs, "context").items()}
         assert context == local
+
+
+def group_fields(attrs, name):
+    assert name not in attrs
+    prefix = f"{name}."
+    return {k.removeprefix(prefix): v for k, v in attrs.items() if k.startswith(prefix)}
 
 
 def fields(value):
@@ -405,11 +396,11 @@ def test_python_logging_and_loguru_to_otlp():
     for record in records:
         assert start - 1_000_000 <= record.time_unix_nano <= end + 1_000_000
         attrs = {item.key: item.value for item in record.attributes}
-        assert fields(attrs["context"])["post_id"].string_value == "P42"
-        source = fields(attrs["source"])
+        assert group_fields(attrs, "context")["post_id"].string_value == "P42"
+        source = group_fields(attrs, "source")
         assert source == {}
         assert attrs["code.file.path"].string_value.endswith("test_http.py")
-        body = fields(attrs["body"])
+        body = group_fields(attrs, "body")
         assert not {"message", "levelname", "levelno", "event_name"} & body.keys()
         if record.event_name == "comment.hidden":
             assert record.body.string_value == "Hidden C1"
@@ -423,7 +414,7 @@ def test_python_logging_and_loguru_to_otlp():
             assert record.severity_number == 9
             assert record.trace_id.hex() == f"{123:032x}"
             assert record.span_id.hex() == f"{17:016x}"
-            assert set(fields(attrs["context"])) == {"post_id"}
+            assert set(group_fields(attrs, "context")) == {"post_id"}
         elif record.event_name == "comment.read":
             assert record.body.string_value == "Read C3"
             assert record.severity_text == "TRACE"
@@ -473,20 +464,14 @@ def test_logging_and_loguru_share_fields_and_preserve_application_values():
             assert event["name"] == "comment.failed"
             body = event["body"]
             assert "event_name" not in body
-            assert body["message"] == "Could not save"
-            assert body["levelname"] == "ERROR"
-            assert body["levelno"] == 40
-            assert body["exc_type"] == "ValueError"
+            assert body["exc_type"] == "custom"
             assert body["exc_message"] == "invalid comment"
             assert "ValueError: invalid comment" in body["exc_text"]
-            assert body["extra"]["exc_type"] == "custom"
             sink(event)
-    assert captured[1]["body"]["extra"] == {
-        "message": "payload",
-        "levelname": "client",
-        "levelno": 7,
-        "exc_type": "custom",
-    }
+    assert captured[0]["body"]["message"] == "Could not save"
+    assert captured[1]["body"]["message"] == "payload"
+    assert captured[1]["body"]["levelname"] == "client"
+    assert captured[1]["body"]["levelno"] == 7
     assert len(records) == 2
     payloads = []
     for record in records:
@@ -497,16 +482,15 @@ def test_logging_and_loguru_share_fields_and_preserve_application_values():
         assert attrs["exception.type"].string_value == "ValueError"
         assert attrs["exception.message"].string_value == "invalid comment"
         assert "ValueError: invalid comment" in attrs["exception.stacktrace"].string_value
-        body = fields(attrs["body"])
-        assert set(body) == {"attempt", "extra"}
-        extra = fields(body["extra"])
-        assert extra["exc_type"].string_value == "custom"
-        if "message" in extra:
+        body = group_fields(attrs, "body")
+        assert body["exc_type"].string_value == "custom"
+        assert body["attempt"].int_value == 2
+        if "message" in body:
             payloads.append(
                 (
-                    extra["message"].string_value,
-                    extra["levelname"].string_value,
-                    extra["levelno"].int_value,
+                    body["message"].string_value,
+                    body["levelname"].string_value,
+                    body["levelno"].int_value,
                 )
             )
     assert payloads == [("payload", "client", 7)]
@@ -565,7 +549,7 @@ def test_buffered_logging_preserves_native_levels_and_user_fields():
         assert record.severity_number == levels[level]
         assert record.severity_text == event["body"]["levelname"]
         attrs = {item.key: item.value for item in record.attributes}
-        body = fields(attrs["body"])
+        body = group_fields(attrs, "body")
         assert body["level"].string_value == "editor"
         if record.severity_number:
             assert set(body) == {"level"}
@@ -612,8 +596,8 @@ def test_only_captured_logs_use_the_logging_projection():
         assert record.trace_id.hex() == f"{identity.trace_id:032x}"
         assert record.span_id.hex() == f"{identity.span_id:016x}"
         attrs = {item.key: item.value for item in record.attributes}
-        assert {k: v.string_value for k, v in fields(attrs["context"]).items()} == local
-        body = fields(attrs["body"])
+        assert {k: v.string_value for k, v in group_fields(attrs, "context").items()} == local
+        body = group_fields(attrs, "body")
         if record.event_name == "log" and "levelno" not in attrs:
             assert {k: v.string_value for k, v in body.items()} == {"level": "editor"}
             assert record.severity_number == 13
@@ -648,7 +632,7 @@ def test_span_locations_export_once_and_keep_conflicting_attributes():
     ]
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
-        assert "location" not in fields(attrs["source"])
+        assert "location" not in group_fields(attrs, "source")
         if record.event_name == "file.sent":
             assert attrs["code.file.path"].string_value == "send.py"
             assert attrs["code.line.number"].int_value == 8
@@ -696,13 +680,13 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
     for index, record in enumerate(records):
         identity = (parent if index in (3, 4) else child).get_span_context()
         attrs = {item.key: item.value for item in record.attributes}
-        context = fields(attrs["context"])
+        context = group_fields(attrs, "context")
         assert context["post_id"].string_value == "P42"
         assert set(context) == {"post_id"}
         assert record.trace_id.hex() == f"{identity.trace_id:032x}"
         assert record.span_id.hex() == f"{identity.span_id:016x}"
-        assert fields(attrs["source"]) == {}
-        body = fields(attrs["body"])
+        assert group_fields(attrs, "source") == {}
+        body = group_fields(attrs, "body")
         assert "duration_ms" not in body
         if index == 1:
             assert body == {}
@@ -775,9 +759,9 @@ def test_buffered_events_keep_their_original_trace_and_observation_time():
             }
             & attrs.keys()
         )
-        assert {k: v.string_value for k, v in fields(attrs["context"]).items()} == local
+        assert {k: v.string_value for k, v in group_fields(attrs, "context").items()} == local
         if index != 1:
-            assert {k: v.string_value for k, v in fields(attrs["body"]).items()} == payload
+            assert {k: v.string_value for k, v in group_fields(attrs, "body").items()} == payload
         if index == 2:
             assert not record.trace_id and not record.span_id and not record.flags
         else:
@@ -828,7 +812,7 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
         )
         assert attrs["code.file.path"].string_value == __file__
         assert attrs["code.line.number"].int_value > 0
-        body = fields(attrs["body"])
+        body = group_fields(attrs, "body")
         if i < 2:
             assert record.body.string_value == "Could not save C9"
             assert attrs["exception.type"].string_value == "ValueError"
@@ -899,7 +883,7 @@ def test_resource_aliases_and_colon_separated_locations():
         "service.name": "comments",
         "service.version": "2",
         "service.instance.id": "i1",
-        "deployment.environment.name": "production",
+        "deployment.environment.name": "prod",
         "cloud.region": "eu",
         "cloud.availability_zone": "w1",
         "host.name": "node",
@@ -920,7 +904,7 @@ def test_resource_aliases_and_colon_separated_locations():
             expected.update(env="staging", process_id="unknown")
         else:
             expected["additional"] = "source-only"
-        assert {k: v.string_value for k, v in fields(attrs["source"]).items()} == expected
+        assert {k: v.string_value for k, v in group_fields(attrs, "source").items()} == expected
         if index == 0:
             assert attrs["code.file.path"].string_value == r"C:\projects\comments.py"
             assert attrs["code.line.number"].int_value == 42
@@ -931,10 +915,19 @@ def test_resource_aliases_and_colon_separated_locations():
 def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
     captured = []
     node = {"id": 17, "roles": ["api", "worker"], "active": True}
-    mtel.init("comments", sink=captured.append, process_id=173, region=node, version=False)
+    mtel.init(
+        "comments",
+        sink=captured.append,
+        process_id=173,
+        region=node,
+        version=False,
+        location={"line": 12},
+        component="app",
+    )
     with mtel.scope(post_id="42"), capture_logger("comments", mtel.LoggingHandler()) as logger:
         logger.warning("Saved", extra={"n": 1})
-    captured[0]["source"]["location"] = {"line": 12}
+    assert captured[0]["source"]["component"] == "app"
+    assert captured[0]["source"]["location"] == {"line": 12}
     original = deepcopy(captured[0])
     resources = []
     with collect_logs(resources) as (records, sink):
@@ -946,8 +939,8 @@ def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
     assert set(resource) == {"service.name", "process.pid"}
     assert resource["process.pid"].int_value == 173
     attrs = {item.key: item.value for item in records[0].attributes}
-    assert set(fields(attrs["body"])) == {"n"}
-    source = fields(attrs["source"])
+    assert set(group_fields(attrs, "body")) == {"n"}
+    source = group_fields(attrs, "source")
     assert set(source) == {"region", "version", "location"}
     assert source["version"].WhichOneof("value") == "bool_value"
     assert fields(source["location"])["line"].int_value == 12
@@ -985,6 +978,7 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
                 "db.system.name": "postgresql",
                 "http.response.status_code": 500,
                 "body": "original",
+                "source.service": "span-service",
             },
         ) as span,
     ):
@@ -1015,24 +1009,25 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
         assert len(attrs) == len(record.attributes)
-        assert {k: v.string_value for k, v in fields(attrs["source"]).items()} == {
+        assert {k: v.string_value for k, v in group_fields(attrs, "source").items()} == {
             "service": "comments",
             "process_id": "99",
         }
         assert record.trace_id.hex() == f"{parent.trace_id:032x}"
         assert record.span_id.hex() == f"{span.get_span_context().span_id:016x}"
         assert record.flags == span.get_span_context().trace_flags
-        body = fields(attrs["body"])
+        body = group_fields(attrs, "body")
         if record.event_name == "exception":
             assert "error.type" not in attrs
             for key in ("exception.type", "exception.message", "exception.stacktrace", "cache.hit"):
                 assert key in attrs and key not in body
             assert body["context"].string_value == "original"
-            assert fields(attrs["context"]) == {}
+            assert group_fields(attrs, "context") == {}
             continue
         assert attrs["db.system.name"].string_value == "postgresql"
         assert attrs["http.response.status_code"].int_value == 500
-        assert set(fields(body["attributes"])) == {"body"}
+        assert set(fields(body["attributes"])) == {"body", "source.service"}
+        assert fields(body["attributes"])["source.service"].string_value == "span-service"
         assert fields(body["attributes"])["body"].string_value == "original"
         assert body["trace_state"].string_value == "vendor=ok"
         if record.event_name == "span.ended":
@@ -1115,7 +1110,7 @@ def test_replayed_events_with_rfc3339_offsets():
     assert [r.time_unix_nano for r in records] == [1767225600123456789] * 3 + [1767225600000000000]
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
-        assert fields(fields(attrs["body"])["counts"])["1"].int_value == 5
+        assert fields(group_fields(attrs, "body")["counts"])["1"].int_value == 5
 
 
 def test_redirects_strip_all_propagation_headers_until_the_chain_ends():
@@ -1174,6 +1169,12 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
 
     class Processor(LogRecordProcessor):
         def on_emit(self, entry):
+            assert entry.resource.attributes == {
+                "service.name": "api",
+                "deployment.environment.name": "staging",
+            }
+            assert entry.log_record.attributes["source.service"] == "comments"
+            assert entry.log_record.attributes["source.env"] == "prod"
             deliveries.append(entry.log_record.event_name)
             logger.warning("exporting")
 
@@ -1184,10 +1185,15 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
             deliveries.append("flushed")
             return True
 
-    provider = LoggerProvider(shutdown_on_exit=False)
+    provider = LoggerProvider(
+        resource=Resource({"service.name": "api", "deployment.environment.name": "staging"}),
+        shutdown_on_exit=False,
+    )
     provider.add_log_record_processor(Processor())
     try:
-        mtel.init("comments", sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider)))
+        mtel.init(
+            "comments", env="prod", sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider))
+        )
         mtel.event("comment.posted")
         assert deliveries == ["comment.posted"]
         assert [event["name"] for event in records] == ["comment.posted"]

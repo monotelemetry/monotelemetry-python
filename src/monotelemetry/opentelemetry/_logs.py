@@ -21,10 +21,20 @@ from ..logging import _LogBody
 
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.logs import LogRecord, SeverityNumber
-    from opentelemetry.sdk.logs import LoggerProvider, LogRecordLimits, ReadWriteLogRecord
+    from opentelemetry.sdk.logs import (
+        LoggerProvider,
+        LogRecordLimits,
+        LogRecordProcessor,
+        ReadWriteLogRecord,
+    )
 else:
     from opentelemetry._logs import LogRecord, SeverityNumber
-    from opentelemetry.sdk._logs import LoggerProvider, LogRecordLimits, ReadWriteLogRecord
+    from opentelemetry.sdk._logs import (
+        LoggerProvider,
+        LogRecordLimits,
+        LogRecordProcessor,
+        ReadWriteLogRecord,
+    )
 
 _NO_SPAN = set_span_in_context(INVALID_SPAN, Context())
 _RESOURCE_KEYS = {
@@ -78,8 +88,6 @@ def _resource(source, remaining):
                     continue
             elif not isinstance(value, str) or not value.strip():
                 continue
-            elif candidate == "env" and value == "prod":
-                value = "production"
             current = resource.get(mapped)
             if current is None or (
                 mapped == "service.name" and str(current).partition(":")[0] == "unknown_service"
@@ -90,19 +98,16 @@ def _resource(source, remaining):
     return Resource(resource, schema_url=schema)
 
 
-def _encode(event: Event):
+def _encode(event: Event, resource: Resource | None):
     source = event["source"]
     origin = source if isinstance(source, _Source) else None
     original = event["body"]
     body = original.copy()
     local = source.copy()
-    resource = _resource(source, local)
+    if resource is None:
+        resource = _resource(source, local)
     fields = event["context"].copy()
-    attrs: dict[str, object] = {
-        "body": body,
-        "source": local,
-        "context": fields,
-    }
+    attrs: dict[str, object] = {}
     component = source.get("component")
     if origin is not None and origin.scope:
         scope = InstrumentationScope(*origin.scope)
@@ -119,43 +124,51 @@ def _encode(event: Event):
     text = None
     content = event["name"]
     if isinstance(original, _LogBody):
-        level = body.get("levelno")
-        label = body.get("levelname")
+        generated = {key: body.pop(key) for key in original.generated if key in body}
+        generated.update(original.overrides)
+        level = generated.get("levelno")
+        label = generated.get("levelname")
         if level == 5 and label == "TRACE":
             severity = SeverityNumber.TRACE
         elif type(level) is int and level >= logging.DEBUG:
             band, step = divmod(level, 10)
             severity = SeverityNumber(min(band * 4 + min(step + 1, 4), 24))
         if severity is not None:
-            del body["levelno"]
+            del generated["levelno"]
         if isinstance(label, str):
-            text = body.pop("levelname")
-        if isinstance(body.get("message"), str):
-            content = body.pop("message")
+            text = generated.pop("levelname")
+        if isinstance(generated.get("message"), str):
+            content = generated.pop("message")
         if original.function and not original.function.startswith("<"):
             attrs["code.function.name"] = original.function
-        if isinstance(body.get("stack_info"), str):
-            attrs["code.stacktrace"] = body.pop("stack_info")
-        if isinstance(body.get("exc_text"), str):
-            attrs["exception.stacktrace"] = body.pop("exc_text")
-        if original.has_exception:
-            for key, mapped in (
-                ("exc_type", "exception.type"),
-                ("exc_message", "exception.message"),
-            ):
-                if isinstance(body.get(key), str):
-                    attrs[mapped] = body.pop(key)
+        if isinstance(generated.get("stack_info"), str):
+            attrs["code.stacktrace"] = generated.pop("stack_info")
+        if isinstance(generated.get("exc_text"), str):
+            attrs["exception.stacktrace"] = generated.pop("exc_text")
+        for key, mapped in (
+            ("exc_type", "exception.type"),
+            ("exc_message", "exception.message"),
+        ):
+            if isinstance(generated.get(key), str):
+                attrs[mapped] = generated.pop(key)
+        for key, value in generated.items():
+            body.setdefault(key, value)
     if origin is not None and origin.span_event is not None:
         extra = body if origin.span_event else body.get("attributes")
         if isinstance(extra, Mapping):
             remaining = {}
             for key, value in extra.items():
-                if key and key not in attrs:
+                prefix, _, field = key.partition(".")
+                if (
+                    key not in {"", "body", "source", "context", "body.attributes"}
+                    and not (prefix == "source" and field in local)
+                    and not (prefix == "context" and field in fields)
+                ):
                     attrs[key] = value
                 else:
                     remaining[key] = value
             if origin.span_event:
-                attrs["body"] = remaining
+                body = remaining
             elif remaining:
                 body["attributes"] = remaining
             else:
@@ -199,6 +212,9 @@ def _encode(event: Event):
             del fields["trace_id"]
         if fields.get("span_id") == f"{span_id:016x}":
             del fields["span_id"]
+    for group, values in (("body", body), ("source", local), ("context", fields)):
+        for key, value in values.items():
+            attrs.setdefault(f"{group}.{key}", value)
     record = LogRecord(
         context=context,
         timestamp=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
@@ -217,12 +233,21 @@ def _encode(event: Event):
         and isinstance(record.attributes, BoundedAttributes)
     ):
         record.attributes.dropped += origin.dropped_attributes
-    return entry
+    return entry, scope
 
 
 class OpenTelemetrySink:
     def __init__(self, provider: LoggerProvider):
         self._provider = provider
+        self._resource: Resource | None = provider.resource
+
+    @classmethod
+    def from_processor(cls, processor: LogRecordProcessor) -> "OpenTelemetrySink":
+        provider = LoggerProvider(resource=Resource({}), shutdown_on_exit=False)
+        provider.add_log_record_processor(processor)
+        sink = cls(provider)
+        sink._resource = None
+        return sink
 
     def enabled(self, name: str) -> bool:
         return not get_value(_SUPPRESS_INSTRUMENTATION_KEY)
@@ -230,9 +255,7 @@ class OpenTelemetrySink:
     def __call__(self, event: Event) -> None:
         if not self.enabled(event["name"]):
             return
-        entry = _encode(event)
-        scope = entry.instrumentation_scope
-        entry.resource = self._provider.resource.merge(entry.resource)
+        entry, scope = _encode(event, self._resource)
         logger = self._provider.get_logger(
             scope.name, scope.version, scope.schema_url, scope.attributes
         )
