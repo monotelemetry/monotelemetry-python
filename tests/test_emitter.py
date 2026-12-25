@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -60,6 +62,44 @@ def test_concurrent_emitters_keep_task_context():
         await asyncio.gather(run("one"), run("two"))
 
     asyncio.run(main())
+
+
+def test_library_can_import_before_init_without_optional_packages(tmp_path):
+    package = Path(mtel.__file__).parent
+    shutil.copytree(package, tmp_path / "monotelemetry")
+    fixtures = Path(__file__).parent / "fixtures"
+    script = """
+import sys
+from importlib.util import find_spec
+
+assert find_spec("opentelemetry") is None
+sys.path[:0] = sys.argv[1:3]
+from comments import post
+
+post("before")
+sys.path.insert(0, sys.argv[3])
+import monotelemetry as mtel
+
+events = []
+mtel.init("api", sink=events.append)
+with mtel.scope(post_id="P42"):
+    with mtel.Emitter("job", sink=events.append).scope():
+        post("C1")
+    post("C2")
+assert mtel.context() == {}
+assert len(events) == 2
+for record, service, comment in zip(events, ("job", "api"), ("C1", "C2")):
+    assert record["source"]["component"] == "comments"
+    assert record["source"]["service"] == service
+    assert record["name"] == "comment.posted"
+    assert record["context"] == {"post_id": "P42", "comment_id": comment}
+"""
+    result = subprocess.run(
+        [sys.executable, "-IS", "-c", script, fixtures, tmp_path, package.parent],
+        check=True,
+        capture_output=True,
+    )
+    assert result.stdout == result.stderr == b""
 
 
 def test_span_capture_works_without_the_logs_sdk():
