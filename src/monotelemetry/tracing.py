@@ -1,6 +1,6 @@
 from opentelemetry.sdk.trace import SpanProcessor
 
-from ._core import _activate, _delivering, _emit, _Source, context
+from ._core import _activate, _current_emitter, _delivering, _emit, _Source, context
 
 
 def _source(span, attributes, *, event=False):
@@ -44,11 +44,13 @@ class SpanEventProcessor(SpanProcessor):
         self._contexts = {}
 
     def on_start(self, span, parent_context=None):
-        if _delivering.get():
+        emitter = _current_emitter()
+        if emitter is None or _delivering.get():
             return
         identity = span.get_span_context()
-        self._contexts[identity.trace_id, identity.span_id] = context()
+        self._contexts[identity.trace_id, identity.span_id] = (emitter, context())
         _emit(
+            emitter,
             "span.started",
             _body(span, identity),
             _source(span, span.attributes),
@@ -60,15 +62,16 @@ class SpanEventProcessor(SpanProcessor):
         identity = span.get_span_context()
         if identity is None:
             return
-        fields = self._contexts.pop((identity.trace_id, identity.span_id), None)
-        if fields is None:
+        captured = self._contexts.pop((identity.trace_id, identity.span_id), None)
+        if captured is None:
             return
+        emitter, fields = captured
         with _activate(fields):
             for item in span.events:
                 attrs = dict(item.attributes or {})
                 source = _source(span, attrs, event=True)
                 source.dropped_attributes = getattr(item, "dropped_attributes", 0)
-                _emit(item.name, attrs, source, item.timestamp, span=identity)
+                _emit(emitter, item.name, attrs, source, item.timestamp, span=identity)
             body = _body(span, identity)
             body["status"] = span.status.status_code.name.lower()
             if span.status.description:
@@ -91,7 +94,14 @@ class SpanEventProcessor(SpanProcessor):
                         entry["dropped_attributes_count"] = count
                     links.append(entry)
                 body["links"] = links
-            _emit("span.ended", body, _source(span, span.attributes), span.end_time, span=identity)
+            _emit(
+                emitter,
+                "span.ended",
+                body,
+                _source(span, span.attributes),
+                span.end_time,
+                span=identity,
+            )
 
     def shutdown(self):
         self._contexts.clear()

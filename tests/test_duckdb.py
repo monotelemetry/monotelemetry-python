@@ -13,7 +13,11 @@ SCHEMA = files(mtel).joinpath("schemas/duckdb/schema.sql").read_text(encoding="u
 COMMENT = mtel.Event(
     time="2026-05-14T09:14:08.123456789Z",
     name="comment.posted",
-    source={"service": "comments", "component": "publish"},
+    source={
+        "service": "comments",
+        "component": "publish",
+        "node": {"id": 12, "tags": [True, None]},
+    },
     context={"user_id": "U7", "post_id": "P42", "comment_id": "C9"},
     body={
         "mentions": 2,

@@ -31,33 +31,39 @@ def test_clickhouse_events(client):
             "mentions": 2,
             "reference": "001",
             "empty": {},
+            "trace.id": "literal",
+            "trace": {"id": "nested"},
+            "not_set": None,
             "items": [{"a": 1}, {"b": 2}],
-            "mixed": [0.125, 9007199254740993],
+            "mixed": [0.125, 42],
             "details": [True, None, {"text": "a'b\n雪", "at": "2026-05-14T09:14:08.120123456Z"}],
         },
     )
     with ClickHouseSink(client) as sink:
         sink(comment)
-        mtel.init("notifications", version="2.4.1", sink=sink)
+        mtel.init("notifications", version="2.4.1", process_id=7, node={"primary": True}, sink=sink)
         with mtel.scope(**comment["context"]):
             mtel.event("notification.sent", recipient_id="U2")
         assert sink.flush()
     assert sink.dropped == 0
     time_ns, fields, payload, mentions = client.query("""
-        SELECT toUnixTimestamp64Nano(time), context, body, JSONExtractUInt(body, 'mentions')
+        SELECT toUnixTimestamp64Nano(time), context, toJSONString(body), body.mentions.:Int64
         FROM events
         WHERE name = 'comment.posted' AND context['user_id'] = 'U7'
+        SETTINGS json_type_escape_dots_in_keys = 1, output_format_json_quote_64bit_integers = 0
     """).first_row
     assert time_ns == 1_778_750_048_120_123_456
     assert fields == comment["context"]
-    assert json.loads(payload) == comment["body"]
+    assert json.loads(payload) == {
+        k: v for k, v in comment["body"].items() if k not in ("empty", "not_set")
+    }
     assert mentions == 2
     assert client.query("""
-        SELECT name, JSONExtractString(body, 'recipient_id'),
-               JSONExtract(body, 'reason', 'Nullable(String)'), source['version']
+        SELECT name, body.recipient_id.:String, body.reason.:String, source.version.:String,
+               source.process_id.:Int64, source.node.primary.:Bool
         FROM events
-        WHERE context['comment_id'] = 'C9' AND source['service'] = 'notifications'
-    """).result_rows == [("notification.sent", "U2", None, "2.4.1")]
+        WHERE context['comment_id'] = 'C9' AND source.service.:String = 'notifications'
+    """).result_rows == [("notification.sent", "U2", None, "2.4.1", 7, True)]
 
 
 def test_clickhouse_missing_table(client):

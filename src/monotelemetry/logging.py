@@ -1,7 +1,7 @@
 import logging
 import os
 
-from ._core import _current_span, _delivering, _emit
+from ._core import _current_emitter, _current_span, _delivering, _emit
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
@@ -14,7 +14,8 @@ class _LogBody(dict):
 
 class LoggingHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
-        if _delivering.get():
+        emitter = _current_emitter()
+        if emitter is None or _delivering.get():
             return
         try:
             body = _LogBody((k, v) for k, v in vars(record).items() if k not in _STANDARD)
@@ -48,6 +49,13 @@ class LoggingHandler(logging.Handler):
                 "component": record.name,
                 "location": f"{os.path.basename(record.pathname)}:{record.lineno}",
             }
-            _emit(name, body, source, int(record.created * 1_000_000_000), span=_current_span())
+            _emit(
+                emitter,
+                name,
+                body,
+                source,
+                int(record.created * 1_000_000_000),
+                span=_current_span(),
+            )
         except (LookupError, OSError, OverflowError, TypeError, ValueError):
             self.handleError(record)

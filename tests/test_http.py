@@ -146,12 +146,8 @@ def test_notifications_to_otlp(monkeypatch):
             assert attrs[field].WhichOneof("value") == "kvlist_value"
             maps[field] = {item.key: item.value for item in attrs[field].kvlist_value.values}
         source = maps["mtel.source"]
-        assert source["service"].string_value == "notifications"
-        assert source["instance_id"].string_value == "worker-1"
+        assert set(source) == {"component"}
         assert source["component"].string_value.endswith("test_http")
-        assert (
-            source["location"].string_value == f"test_http.py:{attrs['code.line.number'].int_value}"
-        )
         maps_by_event.append(maps)
     context = maps_by_event[0]["mtel.context"]
     assert context["service"].string_value == "inherited"
@@ -386,44 +382,31 @@ def test_python_logging_and_loguru_to_otlp():
         attrs = {item.key: item.value for item in record.attributes}
         assert fields(attrs["mtel.context"])["post_id"].string_value == "P42"
         source = fields(attrs["mtel.source"])
-        assert source["location"].string_value.startswith("test_http.py:")
+        assert source == {}
+        assert attrs["code.file.path"].string_value.endswith("test_http.py")
         body = fields(attrs["mtel.body"])
-        assert record.body.string_value == body["message"].string_value
-        assert record.severity_text == body["levelname"].string_value
+        assert not {"message", "levelname", "levelno", "event_name"} & body.keys()
         if record.event_name == "comment.hidden":
-            assert source["component"].string_value == "comments.server"
             assert record.body.string_value == "Hidden C1"
             assert record.severity_text == "WARNING"
             assert record.severity_number == 13
-            assert body["levelno"].int_value == logging.WARNING
             assert "level" not in body
             assert body["attempt"].int_value == 2
-            assert body["event_name"].string_value == "comment.hidden"
         elif record.event_name == "log":
             assert record.body.string_value == "Restored"
             assert record.severity_text == "INFO"
             assert record.severity_number == 9
-            assert body["levelno"].int_value == logging.INFO
-            assert (
-                fields(attrs["mtel.context"])["trace_id"].string_value
-                == record.trace_id.hex()
-                == f"{123:032x}"
-            )
-            assert (
-                fields(attrs["mtel.context"])["span_id"].string_value
-                == record.span_id.hex()
-                == f"{17:016x}"
-            )
+            assert record.trace_id.hex() == f"{123:032x}"
+            assert record.span_id.hex() == f"{17:016x}"
+            assert set(fields(attrs["mtel.context"])) == {"post_id"}
         elif record.event_name == "comment.read":
             assert record.body.string_value == "Read C3"
             assert record.severity_text == "TRACE"
             assert record.severity_number == 1
-            assert body["levelno"].int_value == 5
         else:
             assert record.body.string_value == "Sent C2"
             assert record.severity_text == "SUCCESS"
             assert record.severity_number == 12
-            assert body["levelno"].int_value == 25
             assert body["level"].string_value == "editor"
             assert body["characters"].int_value == 42
 
@@ -497,12 +480,15 @@ def test_buffered_logging_preserves_native_levels_and_user_fields():
         assert record.severity_text == event["body"]["levelname"]
         attrs = {item.key: item.value for item in record.attributes}
         body = fields(attrs["mtel.body"])
-        assert body.keys() == event["body"].keys()
         assert body["level"].string_value == "editor"
-        assert body["levelno"].int_value == level
+        if record.severity_number:
+            assert set(body) == {"level"}
+        else:
+            assert set(body) == {"level", "levelno"}
+            assert body["levelno"].int_value == level
 
 
-def test_explicit_logs_native_logs_and_span_logs_share_the_same_projection():
+def test_only_captured_logs_use_the_logging_projection():
     provider = TracerProvider()
     provider.add_span_processor(SpanEventProcessor())
     tracer = provider.get_tracer("comments.backend")
@@ -521,20 +507,18 @@ def test_explicit_logs_native_logs_and_span_logs_share_the_same_projection():
             capture_logger("comments.backend", handler) as logger,
         ):
             with tracer.start_as_current_span("log", attributes=payload) as span:
-                mtel.event("log", **payload)
+                mtel.event("comment.saved", message="Saved")
                 logger.warning("Saved", extra={"level": "editor"})
                 span.add_event("log", payload)
-                mtel.event("log.record", **payload)
             assert mtel.context() == local
     finally:
         provider.shutdown()
     records.sort(key=lambda r: r.time_unix_nano)
     assert [record.event_name for record in records] == [
         "span.started",
+        "comment.saved",
         "log",
         "log",
-        "log",
-        "log.record",
         "span.ended",
     ]
     identity = span.get_span_context()
@@ -543,17 +527,21 @@ def test_explicit_logs_native_logs_and_span_logs_share_the_same_projection():
         assert record.span_id.hex() == f"{identity.span_id:016x}"
         attrs = {item.key: item.value for item in record.attributes}
         assert {k: v.string_value for k, v in fields(attrs["mtel.context"]).items()} == local
-        if record.event_name == "log":
-            body = fields(attrs["mtel.body"])
-            assert {
-                k: v.int_value if k == "levelno" else v.string_value for k, v in body.items()
-            } == payload
+        body = fields(attrs["mtel.body"])
+        if record.event_name == "log" and "levelno" not in attrs:
+            assert {k: v.string_value for k, v in body.items()} == {"level": "editor"}
             assert record.severity_number == 13
             assert record.severity_text == "WARNING"
             assert record.body.string_value == "Saved"
+            continue
+        assert not record.severity_number and not record.severity_text
+        assert record.body.WhichOneof("value") is None
+        if record.event_name == "comment.saved":
+            assert body["message"].string_value == "Saved"
         else:
-            assert not record.severity_number and not record.severity_text
-            assert record.body.WhichOneof("value") is None
+            assert attrs["levelno"].int_value == logging.WARNING
+            assert attrs["levelname"].string_value == "WARNING"
+            assert attrs["message"].string_value == "Saved"
 
 
 def test_otel_recording_spans_and_explicit_events_to_otlp():
@@ -594,17 +582,17 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         attrs = {item.key: item.value for item in record.attributes}
         context = fields(attrs["mtel.context"])
         assert context["post_id"].string_value == "P42"
-        assert (
-            context["trace_id"].string_value == record.trace_id.hex() == f"{identity.trace_id:032x}"
-        )
-        assert context["span_id"].string_value == record.span_id.hex() == f"{identity.span_id:016x}"
-        source = fields(attrs["mtel.source"])
-        assert source["component"].string_value == "comments.backend"
+        assert set(context) == {"post_id"}
+        assert record.trace_id.hex() == f"{identity.trace_id:032x}"
+        assert record.span_id.hex() == f"{identity.span_id:016x}"
+        assert fields(attrs["mtel.source"]) == {}
         body = fields(attrs["mtel.body"])
         assert "duration_ms" not in body
         if index == 2:
-            assert body["id"].int_value == 1
-            assert source["location"].string_value == "comments.py:7"
+            assert body == {}
+            assert attrs["id"].int_value == 1
+            assert attrs["code.file.path"].string_value == "comments.py"
+            assert attrs["code.line.number"].int_value == 7
             continue
         if index in (0, 4):
             assert body["kind"].string_value == "server"
@@ -619,7 +607,8 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         if index == 3:
             assert body["status"].string_value == "error"
             assert body["status_message"].string_value == "busy"
-            assert fields(body["attributes"])["rows"].int_value == 3
+            assert "attributes" not in body
+            assert attrs["rows"].int_value == 3
             link = fields(body["links"].array_value.values[0])
             assert link["trace_id"].string_value == records[0].trace_id.hex()
             assert link["span_id"].string_value == records[0].span_id.hex()
@@ -726,22 +715,17 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
         body = fields(attrs["mtel.body"])
         if i < 2:
             assert record.body.string_value == "Could not save C9"
-            assert (
-                attrs["exception.type"].string_value
-                == body["exc_type"].string_value
-                == "ValueError"
-            )
-            assert (
-                attrs["exception.message"].string_value
-                == body["exc_message"].string_value
-                == "invalid comment\nC9"
-            )
-            assert attrs["exception.stacktrace"].string_value == body["exception"].string_value
-            assert "ValueError: invalid comment\nC9" in body["exception"].string_value
+            assert attrs["exception.type"].string_value == "ValueError"
+            assert attrs["exception.message"].string_value == "invalid comment\nC9"
+            assert "ValueError: invalid comment\nC9" in attrs["exception.stacktrace"].string_value
+            assert not {"exc_type", "exc_message", "exception"} & body.keys()
         else:
             assert not any(key.startswith("exception.") for key in attrs)
         if i == 0:
-            assert attrs["code.stacktrace"].string_value == body["stack_info"].string_value
+            assert "Stack" in attrs["code.stacktrace"].string_value
+            assert "stack_info" not in body
+        if i == 2:
+            assert body["exc_type"].string_value == "custom"
         assert "error.type" not in attrs
         if i == 3:
             assert body["error.type"].string_value == "rejected"
@@ -813,14 +797,48 @@ def test_resource_aliases_and_colon_separated_locations():
     assert explicit["deployment.environment.name"].string_value == "prod"
     for index, (event, record) in enumerate(zip(captured, records, strict=True)):
         attrs = {item.key: item.value for item in record.attributes}
-        assert {k: v.string_value for k, v in fields(attrs["mtel.source"]).items()} == event[
-            "source"
-        ]
+        expected = {"component": event["source"]["component"]}
+        if index:
+            expected["location"] = event["source"]["location"]
+        if index == len(records) - 1:
+            expected.update(env="staging", process_id="unknown")
+        else:
+            expected["additional"] = "source-only"
+        assert {k: v.string_value for k, v in fields(attrs["mtel.source"]).items()} == expected
         if index == 0:
             assert attrs["code.file.path"].string_value == r"C:\projects\comments.py"
             assert attrs["code.line.number"].int_value == 42
         else:
             assert not {"code.file.path", "code.line.number"} & attrs.keys()
+
+
+def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
+    captured = []
+    node = {"id": 17, "roles": ["api", "worker"], "active": True}
+    mtel.init("comments", sink=captured.append, process_id=173, region=node, version=False)
+    with mtel.scope(post_id=42), capture_logger("comments", mtel.LoggingHandler()) as logger:
+        logger.warning("Saved", extra={"n": 1})
+    captured[0]["source"]["location"] = {"line": 12}
+    original = deepcopy(captured[0])
+    resources = []
+    with collect_logs(resources) as (records, sink):
+        sink(captured[0])
+    assert captured[0] == original
+    assert original["source"]["region"] == node
+    assert original["context"] == {"post_id": "42"}
+    resource = {item.key: item.value for item in resources[0].resource.attributes}
+    assert set(resource) == {"service.name", "process.pid"}
+    assert resource["process.pid"].int_value == 173
+    attrs = {item.key: item.value for item in records[0].attributes}
+    assert set(fields(attrs["mtel.body"])) == {"n"}
+    source = fields(attrs["mtel.source"])
+    assert set(source) == {"region", "version", "location"}
+    assert source["version"].WhichOneof("value") == "bool_value"
+    assert fields(source["location"])["line"].int_value == 12
+    region = fields(source["region"])
+    assert region["id"].int_value == 17
+    assert region["active"].bool_value
+    assert [v.string_value for v in region["roles"].array_value.values] == ["api", "worker"]
 
 
 def test_native_spans_keep_scope_resource_and_original_attributes_after_buffering():
@@ -881,7 +899,10 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
         assert len(attrs) == len(record.attributes)
-        assert fields(attrs["mtel.source"])["service"].string_value == "comments"
+        assert {k: v.string_value for k, v in fields(attrs["mtel.source"]).items()} == {
+            "service": "comments",
+            "process_id": "99",
+        }
         assert record.trace_id.hex() == f"{parent.trace_id:032x}"
         assert record.span_id.hex() == f"{span.get_span_context().span_id:016x}"
         assert record.flags == span.get_span_context().trace_flags
@@ -889,12 +910,13 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
         if record.event_name == "exception":
             assert "error.type" not in attrs
             for key in ("exception.type", "exception.message", "exception.stacktrace", "cache.hit"):
-                assert attrs[key] == body[key]
+                assert key in attrs and key not in body
             assert body["mtel.context"].string_value == "original"
-            assert fields(attrs["mtel.context"])["span_id"].string_value == record.span_id.hex()
+            assert fields(attrs["mtel.context"]) == {}
             continue
         assert attrs["db.system.name"].string_value == "postgresql"
         assert attrs["http.response.status_code"].int_value == 500
+        assert set(fields(body["attributes"])) == {"mtel.body"}
         assert fields(body["attributes"])["mtel.body"].string_value == "original"
         assert body["trace_state"].string_value == "vendor=ok"
         if record.event_name == "span.ended":

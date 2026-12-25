@@ -29,12 +29,12 @@ from .logging import _LogBody
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
     from opentelemetry.logs import LogRecord, SeverityNumber
-    from opentelemetry.sdk.logs import ReadWriteLogRecord
+    from opentelemetry.sdk.logs import LogRecordLimits, ReadWriteLogRecord
     from opentelemetry.sdk.logs.export import BatchLogRecordProcessor, LogRecordExportResult
 else:
     from opentelemetry._logs import LogRecord, SeverityNumber
     from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-    from opentelemetry.sdk._logs import ReadWriteLogRecord
+    from opentelemetry.sdk._logs import LogRecordLimits, ReadWriteLogRecord
     from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExportResult
 
 _NO_SPAN = set_span_in_context(INVALID_SPAN, Context())
@@ -66,90 +66,131 @@ def _field(value: object) -> AnyValue:
     return str(value)
 
 
-def _positive_int(value: str) -> int | None:
-    if len(value) <= 19 and value.isascii() and value.isdecimal():
-        number = int(value)
-        if 0 < number < 2**63:
-            return number
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, str) and len(value) <= 19 and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is int and 0 < value < 2**63:
+        return value
     return None
 
 
-def _resource(source):
-    resource = {}
-    for key, mapped in _RESOURCE_KEYS.items():
-        value = source.get(mapped, source.get(key))
-        if not value:
-            continue
-        if mapped == "process.pid":
-            if pid := _positive_int(value):
-                resource[mapped] = pid
-        elif key == "env" and mapped not in source and value == "prod":
-            resource[mapped] = "production"
-        else:
-            resource[mapped] = value
+def _resource(source, remaining):
     schema = ""
+    resource = {}
     if isinstance(source, _Source) and source.resource:
         schema, attributes = source.resource
-        for key, value in attributes.items():
-            if (
-                key == "service.name"
-                and key in resource
-                and str(value).partition(":")[0] == "unknown_service"
-            ):
+        resource.update(attributes)
+    for key, mapped in _RESOURCE_KEYS.items():
+        for candidate in (mapped, key):
+            value = source.get(candidate)
+            if mapped == "process.pid":
+                value = _positive_int(value)
+                if value is None:
+                    continue
+            elif not isinstance(value, str) or not value.strip():
                 continue
-            resource[key] = value
+            elif candidate == "env" and value == "prod":
+                value = "production"
+            current = resource.get(mapped)
+            if current is None or (
+                mapped == "service.name" and str(current).partition(":")[0] == "unknown_service"
+            ):
+                resource[mapped] = value
+            if resource[mapped] == value:
+                del remaining[candidate]
     return Resource(resource, schema_url=schema)
 
 
 def _encode(event: Event):
     source = event["source"]
     origin = source if isinstance(source, _Source) else None
-    body = event["body"]
+    original = event["body"]
+    body = original.copy()
+    local = source.copy()
+    resource = _resource(source, local)
+    fields = event["context"].copy()
     attrs: dict[str, object] = {
         "mtel.body": body,
-        "mtel.source": source,
-        "mtel.context": event["context"],
+        "mtel.source": local,
+        "mtel.context": fields,
     }
-    level = body.get("levelno")
-    label = body.get("levelname")
-    message = body.get("message")
-    log = isinstance(body, _LogBody) or (
-        event["name"] == "log"
-        and type(level) is int
-        and isinstance(label, str)
-        and isinstance(message, str)
-    )
+    component = source.get("component")
     if origin is not None and origin.scope:
         scope = InstrumentationScope(*origin.scope)
+    elif isinstance(original, _LogBody) and isinstance(component, str) and component:
+        scope = InstrumentationScope(component)
     else:
-        component = source.get("component") if log else None
-        scope = InstrumentationScope(component or "monotelemetry")
-    if origin is not None and origin.span_event is not None:
-        original = body if origin.span_event else body.get("attributes", {})
-        if isinstance(original, Mapping):
-            for key, value in original.items():
-                attrs.setdefault(key, value)
-    path, _, line = source.get("location", "").rpartition(":")
-    _, colon, suffix = path.rpartition(":")
-    ambiguous = colon and (not suffix or suffix.isdecimal())
-    if path.strip() and not ambiguous and (number := _positive_int(line)):
-        attrs.setdefault("code.file.path", path)
-        attrs.setdefault("code.line.number", number)
-    if isinstance(body, _LogBody):
-        if body.pathname and "code.file.path" in attrs:
-            attrs["code.file.path"] = body.pathname
-        if body.function and not body.function.startswith("<"):
-            attrs["code.function.name"] = body.function
+        scope = InstrumentationScope("monotelemetry")
+    if (
+        isinstance(original, _LogBody) or (origin is not None and origin.scope)
+    ) and component == scope.name:
+        local.pop("component", None)
+
+    severity = None
+    text = None
+    content = None
+    if isinstance(original, _LogBody):
+        level = body.get("levelno")
+        label = body.get("levelname")
+        if level == 5 and label == "TRACE":
+            severity = SeverityNumber.TRACE
+        elif type(level) is int and level >= logging.DEBUG:
+            band, step = divmod(level, 10)
+            severity = SeverityNumber(min(band * 4 + min(step + 1, 4), 24))
+        if severity is not None:
+            del body["levelno"]
+        if isinstance(label, str):
+            text = body.pop("levelname")
+        if isinstance(body.get("message"), str):
+            content = body.pop("message")
+        if body.get("event_name") == event["name"]:
+            del body["event_name"]
+        if original.function and not original.function.startswith("<"):
+            attrs["code.function.name"] = original.function
         if isinstance(body.get("stack_info"), str):
-            attrs["code.stacktrace"] = body["stack_info"]
-        if body.has_exception:
+            attrs["code.stacktrace"] = body.pop("stack_info")
+        if original.has_exception:
             for key, mapped in (
                 ("exc_type", "exception.type"),
                 ("exc_message", "exception.message"),
                 ("exception", "exception.stacktrace"),
             ):
                 if isinstance(body.get(key), str):
-                    attrs[mapped] = body[key]
+                    attrs[mapped] = body.pop(key)
+    if origin is not None and origin.span_event is not None:
+        extra = body if origin.span_event else body.get("attributes")
+        if isinstance(extra, Mapping):
+            remaining = {}
+            for key, value in extra.items():
+                if key and key not in attrs:
+                    attrs[key] = value
+                else:
+                    remaining[key] = value
+            if origin.span_event:
+                attrs["mtel.body"] = remaining
+            elif remaining:
+                body["attributes"] = remaining
+            else:
+                body.pop("attributes", None)
+        if (
+            not origin.span_event
+            and origin.dropped_attributes
+            and body.get("dropped_attributes_count") == origin.dropped_attributes
+        ):
+            del body["dropped_attributes_count"]
+    location = source.get("location")
+    if isinstance(location, str):
+        path, _, line = location.rpartition(":")
+        _, colon, suffix = path.rpartition(":")
+        ambiguous = colon and (not suffix or suffix.isdecimal())
+        if path.strip() and not ambiguous and (number := _positive_int(line)):
+            if isinstance(original, _LogBody) and original.pathname:
+                path = original.pathname
+            attrs.setdefault("code.file.path", path)
+            attrs.setdefault("code.line.number", number)
+            if attrs["code.file.path"] == path and attrs["code.line.number"] == number:
+                del local["location"]
+
     instant = event["time"]
     if instant.endswith(("Z", "z")):
         instant = instant[:-1] + "+00:00"
@@ -160,25 +201,27 @@ def _encode(event: Event):
         trace_id, span_id, flags = origin.trace
         span = NonRecordingSpan(SpanContext(trace_id, span_id, False, TraceFlags(flags)))
         context = set_span_in_context(span, Context())
+        if fields.get("trace_id") == f"{trace_id:032x}":
+            del fields["trace_id"]
+        if fields.get("span_id") == f"{span_id:016x}":
+            del fields["span_id"]
     record = LogRecord(
         context=context,
         timestamp=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
         observed_timestamp=origin.observed_ns if origin is not None else None,
         event_name=event["name"],
+        severity_number=severity,
+        severity_text=text,
+        body=content,
         attributes={key: _field(value) for key, value in attrs.items()},
     )
-    if log:
-        if level == 5 and label == "TRACE":
-            record.severity_number = SeverityNumber.TRACE
-        elif isinstance(level, int) and level >= logging.DEBUG:
-            band, step = divmod(level, 10)
-            record.severity_number = SeverityNumber(min(band * 4 + min(step + 1, 4), 24))
-        if isinstance(label, str):
-            record.severity_text = label
-        if isinstance(message, str):
-            record.body = message
-    entry = ReadWriteLogRecord(record, _resource(source), scope)
-    if origin and origin.dropped_attributes and isinstance(record.attributes, BoundedAttributes):
+    limits = LogRecordLimits(max_log_record_attributes=len(attrs))
+    entry = ReadWriteLogRecord(record, resource, scope, limits)
+    if (
+        origin is not None
+        and origin.dropped_attributes
+        and isinstance(record.attributes, BoundedAttributes)
+    ):
         record.attributes.dropped += origin.dropped_attributes
     return entry
 

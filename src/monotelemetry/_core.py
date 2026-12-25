@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timezone
 from time import time_ns
 from typing import Any, TypedDict
@@ -19,12 +20,12 @@ except ImportError:
 class Event(TypedDict):
     time: str
     name: str
-    source: dict[str, str]
+    source: dict[str, Any]
     context: dict[str, str]
     body: dict[str, Any]
 
 
-class _Source(dict[str, str]):
+class _Source(dict[str, Any]):
     observed_ns: int
     trace: tuple[int, int, int] | None = None
     resource: tuple[str, dict] | None = None
@@ -39,7 +40,6 @@ def _current_span():
 
 _fields: ContextVar[dict[str, str]] = ContextVar("monotelemetry.context")
 _delivering = ContextVar("monotelemetry.delivering", default=False)
-_config: tuple[dict[str, str], Callable[[Event], None]] | None = None
 _stdout_lock = threading.Lock()
 
 
@@ -51,9 +51,35 @@ def _stdout(record: Event) -> None:
         sys.stdout.write(line + "\n")
 
 
-def init(service: str, *, sink: Callable[[Event], None] = _stdout, **source: str) -> None:
-    global _config
-    _config = ({"service": str(service), **{k: str(v) for k, v in source.items()}}, sink)
+class Emitter:
+    def __init__(self, /, service: str, *, sink: Callable[[Event], None] = _stdout, **source: Any):
+        self._source = {"service": service, **deepcopy(source)}
+        self._sink = sink
+
+    @contextmanager
+    def scope(self, /, **fields: object) -> Iterator["Emitter"]:
+        token = _local.set(self)
+        try:
+            with scope(**fields):
+                yield self
+        finally:
+            _local.reset(token)
+
+    def event(self, name: str, /, **body: Any) -> None:
+        _event(self, name, body)
+
+
+_local = ContextVar[Emitter]("monotelemetry.emitter")
+_default: Emitter | None = None
+
+
+def _current_emitter() -> Emitter | None:
+    return _local.get(_default)
+
+
+def init(service: str, *, sink: Callable[[Event], None] = _stdout, **source: Any) -> None:
+    global _default
+    _default = Emitter(service, sink=sink, **source)
 
 
 def context() -> dict[str, str]:
@@ -74,30 +100,33 @@ def scope(**fields: object):
 
 
 def event(name: str, /, **body: Any) -> None:
-    if _config is None:
-        return
-    frame = sys._getframe(1)
+    emitter = _current_emitter()
+    if emitter is not None:
+        _event(emitter, name, body)
+
+
+def _event(emitter: Emitter, name: str, body: dict[str, Any]) -> None:
+    frame = sys._getframe(2)
     file = os.path.basename(frame.f_code.co_filename)
     component = frame.f_globals.get("__name__", "__main__")
     if component == "__main__":
         component = os.path.splitext(file)[0]
-    _emit(name, body, {"component": component, "location": f"{file}:{frame.f_lineno}"})
+    _emit(emitter, name, body, {"component": component, "location": f"{file}:{frame.f_lineno}"})
 
 
 def _emit(
+    emitter: Emitter,
     name: str,
     body: dict[str, Any],
-    source: dict[str, str],
+    source: dict[str, Any],
     timestamp_ns: int | None = None,
     *,
     span=None,
 ) -> None:
-    config = _config
-    if config is None or _delivering.get():
+    if _delivering.get():
         return
-    configured, sink = config
     origin = source if isinstance(source, _Source) else _Source(source)
-    for key, value in configured.items():
+    for key, value in emitter._source.items():
         origin.setdefault(key, value)
     origin.observed_ns = time_ns()
     seconds, nanos = divmod(
@@ -115,7 +144,7 @@ def _emit(
     record = Event(time=timestamp, name=name, source=origin, context=fields, body=body)
     token = _delivering.set(True)
     try:
-        sink(record)
+        emitter._sink(record)
     except Exception:
         logging.getLogger(__name__).exception("Could not deliver MonoTelemetry event %s", name)
     finally:
