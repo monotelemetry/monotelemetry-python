@@ -29,6 +29,17 @@ def test_postgres_batch():
             "comments",
             {"user_id": "U7"},
         )
+        with PostgresSink(db, "pg_temp.events") as sink:
+            emitter = mtel.Emitter("index", sink=sink)
+            emitter.event("index.started")
+            emitter.event("index.raw", files=["a\0b"])
+            emitter.event("index.finished", text=r"\u0000")
+            assert not sink.flush()
+            assert sink.dropped == 1
+            assert sink.flush()
+        assert db.execute(
+            "SELECT name, body FROM events WHERE name LIKE 'index.%' ORDER BY name"
+        ).fetchall() == [("index.finished", {"text": r"\u0000"}), ("index.started", {})]
         with PostgresSink(db, "pg_temp.missing_table") as sink:
             mtel.Emitter("comments", sink=sink).event("rejected")
             assert not sink.flush()

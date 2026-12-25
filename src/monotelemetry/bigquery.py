@@ -7,12 +7,12 @@ from ._database import BatchSink
 
 
 class BigQuerySink(BatchSink):
-    def __init__(self, client: Client, table: str):
+    def __init__(self, client: Client, table: str, *, max_queue_size: int = 2048):
         if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", table):
             raise ValueError("Expected project.dataset.table")
         self._client = client
         self._table = table
-        super().__init__()
+        super().__init__(max_queue_size=max_queue_size)
 
     def _write(self, rows: list[str]) -> None:
         batch = []

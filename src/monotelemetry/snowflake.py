@@ -11,10 +11,12 @@ _INSERT = """
 
 
 class SnowflakeSink(BatchSink):
-    def __init__(self, connection: SnowflakeConnection, table: str = "events"):
+    def __init__(
+        self, connection: SnowflakeConnection, table: str = "events", *, max_queue_size: int = 2048
+    ):
         self._connection = connection
         self._table = validate_table(table)
-        super().__init__()
+        super().__init__(max_queue_size=max_queue_size)
 
     def _write(self, rows: list[str]) -> None:
         with self._connection.cursor() as cursor:

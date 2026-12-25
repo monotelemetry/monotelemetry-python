@@ -98,7 +98,8 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog)
     assert "test-only" not in caplog.text
 
 
-def test_scopedb_slow_server_and_bounded_queue():
+@pytest.mark.parametrize("capacity", [3, 2048])
+def test_scopedb_slow_server_and_bounded_queue(capacity, caplog):
     started = Event()
     release = Event()
     received = []
@@ -110,19 +111,20 @@ def test_scopedb_slow_server_and_bounded_queue():
         received.extend(json.loads(line)["body"]["index"] for line in lines)
         return httpx.Response(200, json={"num_rows_inserted": len(lines)})
 
-    with scopedb(ingest) as client, ScopeDBSink(client) as sink:
+    with scopedb(ingest) as client, ScopeDBSink(client, max_queue_size=capacity) as sink:
         mtel.init("comments", sink=sink)
         mtel.event("queued", index=0)
         try:
             assert started.wait(3)
             assert not sink.flush(timeout_millis=1)
-            for index in range(1, 2050):
+            for index in range(1, capacity + 2):
                 mtel.event("queued", index=index)
             assert sink.dropped == 1
         finally:
             release.set()
         assert not sink.flush()
-        assert received == list(range(2049))
-        mtel.event("recovered", index=2050)
+        assert "ScopeDBSink buffer full (dropped=1)" in caplog.text
+        assert received == list(range(capacity + 1))
+        mtel.event("recovered", index=capacity + 2)
         assert sink.flush()
-        assert received[-1] == 2050
+        assert received[-1] == capacity + 2

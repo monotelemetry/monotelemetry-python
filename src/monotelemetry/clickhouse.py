@@ -4,11 +4,11 @@ from ._database import BatchSink, validate_table
 
 
 class ClickHouseSink(BatchSink):
-    def __init__(self, client: Client, table: str = "events"):
+    def __init__(self, client: Client, table: str = "events", *, max_queue_size: int = 2048):
         self._client = client
         table = validate_table(table, max_parts=2)
         self._table = ".".join(f"`{part}`" for part in table.split("."))
-        super().__init__()
+        super().__init__(max_queue_size=max_queue_size)
 
     def _write(self, rows: list[str]) -> None:
         self._client.raw_insert(

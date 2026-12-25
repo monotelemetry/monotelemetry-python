@@ -96,18 +96,22 @@ def test_duckdb_json_in_caller_transaction():
         assert db.execute('SELECT * FROM "select"').fetchall() == []
 
 
-def test_duckdb_recovers_after_failed_batches():
+def test_duckdb_recovers_after_failed_batches(caplog):
     with duckdb.connect() as db:
         with DuckDBSink(db) as sink:
             sink(COMMENT)
             assert not sink.flush()
             assert sink.dropped == 1
+            assert "DuckDBSink" in caplog.text
+            assert "CatalogException" in caplog.text
+            assert COMMENT["name"] not in caplog.text
             db.execute(SCHEMA)
             db.execute("CREATE UNIQUE INDEX event_names ON events (name)")
             sink(COMMENT)
             sink(COMMENT)
             assert not sink.flush()
             assert sink.dropped == 3
+            assert "ConstraintException" in caplog.text
             mtel.init("notifications", version="2.4.0", sink=sink)
             with mtel.scope(comment_id="C9"):
                 mtel.event("notification.sent", recipient_id="U2")

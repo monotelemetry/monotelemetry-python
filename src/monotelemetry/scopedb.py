@@ -15,14 +15,14 @@ def _integer(value: str) -> int | str:
 
 
 class ScopeDBSink(BatchSink):
-    def __init__(self, client: Client, table: str = "events"):
+    def __init__(self, client: Client, table: str = "events", *, max_queue_size: int = 2048):
         *prefix, name = validate_table(table).split(".")
         self._table = client.table(
             name,
             database=prefix[0] if len(prefix) == 2 else "scopedb",
             schema=prefix[-1] if prefix else "public",
         )
-        super().__init__()
+        super().__init__(max_queue_size=max_queue_size)
 
     def _write(self, rows: list[str]) -> None:
         self._table.append(json.loads(row, parse_int=_integer) for row in rows)
