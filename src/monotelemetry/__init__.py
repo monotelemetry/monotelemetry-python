@@ -1,5 +1,28 @@
-from ._core import Emitter, Event, context, event, init, scope
+from ._core import (
+    Emitter,
+    Event,
+    FilterSink,
+    MultiSink,
+    NameFilterSink,
+    context,
+    event,
+    init,
+    scope,
+)
 from .logging import LoggingHandler
-from .propagation import Propagation
+from .propagation import Propagation, TraceIdSink
 
-__all__ = ["Emitter", "Event", "LoggingHandler", "Propagation", "context", "event", "init", "scope"]
+__all__ = [
+    "Emitter",
+    "Event",
+    "FilterSink",
+    "LoggingHandler",
+    "MultiSink",
+    "NameFilterSink",
+    "Propagation",
+    "TraceIdSink",
+    "context",
+    "event",
+    "init",
+    "scope",
+]

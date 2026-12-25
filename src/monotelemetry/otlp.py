@@ -1,15 +1,10 @@
-import atexit
 import logging
-import os
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
 from datetime import datetime
 from importlib.util import find_spec
-from urllib.parse import urlsplit
 
 from opentelemetry.attributes import BoundedAttributes
-from opentelemetry.context import Context
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceResponse
+from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context, get_value
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import (
@@ -19,23 +14,17 @@ from opentelemetry.trace import (
     TraceFlags,
     set_span_in_context,
 )
-from opentelemetry.util.re import parse_env_headers
 from opentelemetry.util.types import AnyValue
-from requests import Session
 
-from ._core import Event, _delivering, _Source
+from ._core import Event, _Source
 from .logging import _LogBody
 
 if find_spec("opentelemetry.logs") is not None:
-    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
     from opentelemetry.logs import LogRecord, SeverityNumber
-    from opentelemetry.sdk.logs import LogRecordLimits, ReadWriteLogRecord
-    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor, LogRecordExportResult
+    from opentelemetry.sdk.logs import LoggerProvider, LogRecordLimits, ReadWriteLogRecord
 else:
     from opentelemetry._logs import LogRecord, SeverityNumber
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-    from opentelemetry.sdk._logs import LogRecordLimits, ReadWriteLogRecord
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExportResult
+    from opentelemetry.sdk._logs import LoggerProvider, LogRecordLimits, ReadWriteLogRecord
 
 _NO_SPAN = set_span_in_context(INVALID_SPAN, Context())
 _RESOURCE_KEYS = {
@@ -202,6 +191,8 @@ def _encode(event: Event):
     context = _NO_SPAN
     if origin is not None and origin.trace:
         trace_id, span_id, flags = origin.trace
+        if origin.span_event is False and body.get("trace_flags") == flags:
+            del body["trace_flags"]
         span = NonRecordingSpan(SpanContext(trace_id, span_id, False, TraceFlags(flags)))
         context = set_span_in_context(span, Context())
         if fields.get("trace_id") == f"{trace_id:032x}":
@@ -229,81 +220,20 @@ def _encode(event: Event):
     return entry
 
 
-class _Exporter(OTLPLogExporter):
-    def __init__(self, endpoint, headers, explicit):
-        self.dropped = 0
-        session = Session()
-        session.trust_env = False
-        session.hooks["response"].append(self._acknowledge)
-        if explicit:
-            inherited = parse_env_headers(
-                os.getenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
-                or os.getenv("OTEL_EXPORTER_OTLP_HEADERS", ""),
-                liberal=True,
-            )
-            remove = {k.lower() for k in inherited} - {k.lower() for k in headers or {}}
+class OtelSink:
+    def __init__(self, provider: LoggerProvider):
+        self._provider = provider
 
-            def strip_inherited(request):
-                for key in remove:
-                    request.headers.pop(key, None)
-                return request
-
-            session.auth = strip_inherited
-        super().__init__(endpoint=endpoint, headers=headers, session=session)
-
-    def _acknowledge(self, response, **kwargs):
-        if response.status_code == 200 and response.content:
-            ack = ExportLogsServiceResponse.FromString(response.content)
-            self.dropped += ack.partial_success.rejected_log_records
-
-    def export(self, batch):
-        token = _delivering.set(True)
-        try:
-            result = super().export(batch)
-            if result == LogRecordExportResult.FAILURE:
-                self.dropped += len(batch)
-            return result
-        finally:
-            _delivering.reset(token)
-
-
-class OTLP(AbstractContextManager):
-    def __init__(self, endpoint: str | None = None, *, headers=None):
-        explicit = endpoint is not None
-        logs_url = os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-        if endpoint is None:
-            endpoint = (
-                logs_url or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "http://localhost:4318"
-            )
-        url = urlsplit(endpoint if "://" in endpoint else f"http://{endpoint}")
-        if url.scheme not in {"http", "https"} or not url.hostname:
-            raise ValueError("Expected an HTTP OTLP endpoint")
-        if (explicit and url.path in ("", "/")) or (not explicit and not logs_url):
-            url = url._replace(path=url.path.rstrip("/") + "/v1/logs")
-        self._exporter = _Exporter(url.geturl(), headers, explicit)
-        self._processor = BatchLogRecordProcessor(self._exporter)
-        self._closed = False
-        atexit.register(self.close)
-
-    @property
-    def dropped(self) -> int:
-        return self._exporter.dropped
+    def enabled(self, name: str) -> bool:
+        return not get_value(_SUPPRESS_INSTRUMENTATION_KEY)
 
     def __call__(self, event: Event) -> None:
-        if self._closed:
-            self._exporter.dropped += 1
+        if not self.enabled(event["name"]):
             return
-        self._processor.on_emit(_encode(event))
-
-    def flush(self, timeout_millis: int = 30000) -> bool:
-        return self._processor.force_flush(timeout_millis)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        atexit.unregister(self.close)
-        self._processor.shutdown()
-
-    def __exit__(self, *exc) -> None:
-        self.close()
+        entry = _encode(event)
+        scope = entry.instrumentation_scope
+        entry.resource = self._provider.resource.merge(entry.resource)
+        logger = self._provider.get_logger(
+            scope.name, scope.version, scope.schema_url, scope.attributes
+        )
+        logger.emit(entry)

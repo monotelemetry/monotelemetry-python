@@ -13,16 +13,16 @@ SCHEMA = files(mtel).joinpath("schemas/duckdb/schema.sql").read_text(encoding="u
 COMMENT = mtel.Event(
     time="2026-05-14T09:14:08.123456789Z",
     name="comment.posted",
+    body={
+        "mentions": 2,
+        "details": [True, None, 2**64 - 1, {"text": "O'Brien 的评论", "score": 0.125}],
+    },
     source={
         "service": "comments",
         "component": "publish",
         "node": {"id": 12, "tags": [True, None]},
     },
     context={"user_id": "U7", "post_id": "P42", "comment_id": "C9"},
-    body={
-        "mentions": 2,
-        "details": [True, None, 2**64 - 1, {"text": "O'Brien 的评论", "score": 0.125}],
-    },
 )
 
 
@@ -31,7 +31,7 @@ def test_active_trace_survives_database_delivery():
     with duckdb.connect() as db:
         db.execute(SCHEMA)
         with DuckDBSink(db) as sink:
-            mtel.init("comments", sink=sink)
+            mtel.init("comments", sink=mtel.TraceIdSink(sink))
             with use_span(span):
                 mtel.event("comment.posted")
                 with mtel.scope(trace_id="own"):
@@ -39,8 +39,8 @@ def test_active_trace_survives_database_delivery():
             mtel.event("comment.restored")
         rows = dict(db.execute("SELECT name, context FROM events").fetchall())
         assert rows == {
-            "comment.posted": {"trace_id": f"{42:032x}", "span_id": f"{7:016x}"},
-            "comment.hidden": {"trace_id": "own", "span_id": f"{7:016x}"},
+            "comment.posted": {"trace_id": f"{42:032x}"},
+            "comment.hidden": {"trace_id": "own"},
             "comment.restored": {},
         }
 
@@ -56,13 +56,13 @@ def test_duckdb_field_queries():
             assert sink.dropped == 0
         with duckdb.connect(path, read_only=True) as db:
             assert db.execute("""
-                SELECT epoch_ns(time), source, context, body FROM events
+                SELECT epoch_ns(time), body, source, context FROM events
                 WHERE name = 'comment.posted' AND context.comment_id = 'C9'
             """).fetchone() == (
                 1_778_750_048_123_456_789,
+                COMMENT["body"],
                 COMMENT["source"],
                 COMMENT["context"],
-                COMMENT["body"],
             )
             assert db.execute("""
                 SELECT context.user_id, count_if(context.post_id = 'P42'), sum(body.mentions)
@@ -79,18 +79,18 @@ def test_duckdb_json_in_caller_transaction():
         db.execute("SET TimeZone = 'America/Los_Angeles'")
         db.execute("""
             CREATE TEMP TABLE "select" (
-                name VARCHAR, time TIMESTAMPTZ, source JSON, context JSON, body JSON
+                name VARCHAR, time TIMESTAMPTZ, body JSON, source JSON, context JSON
             )
         """)
         db.begin()
         with DuckDBSink(db, "temp.main.select") as sink:
             sink(COMMENT)
-        [row] = db.execute('SELECT epoch_us(time), source, context, body FROM "select"').fetchall()
+        [row] = db.execute('SELECT epoch_us(time), body, source, context FROM "select"').fetchall()
         assert row[0] == 1_778_750_048_123_456
         assert [json.loads(value) for value in row[1:]] == [
+            COMMENT["body"],
             COMMENT["source"],
             COMMENT["context"],
-            COMMENT["body"],
         ]
         db.rollback()
         assert db.execute('SELECT * FROM "select"').fetchall() == []

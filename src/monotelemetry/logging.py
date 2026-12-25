@@ -1,7 +1,7 @@
 import logging
 import os
 
-from ._core import _current_emitter, _current_span, _delivering, _emit
+from ._core import _current_emitter, _current_span, _emit, _suppressed
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
@@ -15,7 +15,7 @@ class _LogBody(dict):
 class LoggingHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         emitter = _current_emitter()
-        if emitter is None or _delivering.get():
+        if emitter is None or _suppressed():
             return
         try:
             body = _LogBody(

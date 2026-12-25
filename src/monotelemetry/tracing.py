@@ -1,6 +1,6 @@
 from opentelemetry.sdk.trace import SpanProcessor
 
-from ._core import _activate, _current_emitter, _delivering, _emit, _Source, context
+from ._core import _activate, _current_emitter, _emit, _Source, _suppressed, context
 
 
 def _source(span, attributes, *, event=False):
@@ -30,10 +30,13 @@ def _body(span, identity) -> dict[str, object]:
     body: dict[str, object] = {
         "span_name": span.name,
         "kind": span.kind.name.lower(),
+        "trace_flags": int(identity.trace_flags),
         "attributes": dict(span.attributes or {}),
     }
     if span.parent and span.parent.is_valid:
         body["parent_span_id"] = f"{span.parent.span_id:016x}"
+        if span.parent.is_remote:
+            body["parent_span_is_remote"] = True
     if identity.trace_state:
         body["trace_state"] = identity.trace_state.to_header()
     return body
@@ -45,17 +48,15 @@ class SpanEventProcessor(SpanProcessor):
 
     def on_start(self, span, parent_context=None):
         emitter = _current_emitter()
-        if emitter is None or _delivering.get():
+        if emitter is None or _suppressed():
             return
         identity = span.get_span_context()
-        self._contexts[identity.trace_id, identity.span_id] = (emitter, context())
-        _emit(
+        self._contexts[identity.trace_id, identity.span_id] = (
             emitter,
-            "span.started",
+            context(),
             _body(span, identity),
             _source(span, span.attributes),
             span.start_time,
-            span=identity,
         )
 
     def on_end(self, span):
@@ -65,8 +66,9 @@ class SpanEventProcessor(SpanProcessor):
         captured = self._contexts.pop((identity.trace_id, identity.span_id), None)
         if captured is None:
             return
-        emitter, fields = captured
+        emitter, fields, initial, origin, start = captured
         with _activate(fields):
+            _emit(emitter, "span.started", initial, origin, start, span=identity)
             for item in span.events:
                 attrs = dict(item.attributes or {})
                 source = _source(span, attrs, event=True)
@@ -88,6 +90,8 @@ class SpanEventProcessor(SpanProcessor):
                         "trace_flags": int(link.context.trace_flags),
                         "attributes": dict(link.attributes or {}),
                     }
+                    if link.context.is_remote:
+                        entry["is_remote"] = True
                     if link.context.trace_state:
                         entry["trace_state"] = link.context.trace_state.to_header()
                     if count := getattr(link, "dropped_attributes", 0):

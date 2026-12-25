@@ -8,9 +8,9 @@ class DuckDBSink(BatchSink):
         target = ".".join(f'"{part}"' for part in validate_table(table).split("."))
         self._connection = connection
         self._insert = f"""
-            INSERT INTO {target} (time, name, source, context, body)
+            INSERT INTO {target} (time, name, body, source, context)
             SELECT value ->> 'time', value ->> 'name',
-                   value -> 'source', value -> 'context', value -> 'body'
+                   value -> 'body', value -> 'source', value -> 'context'
             FROM json_each(?)
         """
         super().__init__()

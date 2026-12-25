@@ -15,7 +15,7 @@ def test_local_emitter_precedence_and_restoration(monkeypatch):
     other = mtel.Emitter("audit", sink=audit.append)
     with mtel.scope(file_id="F42"):
         with worker.scope():
-            assert mtel.Propagation("file_id", "emitter").inject() == "file_id=F42"
+            assert mtel.Propagation().inject() == "file_id=F42"
             mtel.event("start", emitter="sensor")
             mtel.init("default", sink=global_events.append)
             other.event("explicit")
@@ -69,10 +69,74 @@ def test_adapters_keep_emitter_when_span_ends_outside_scope():
             span = provider.get_tracer("worker").start_span("index")
             mtel.LoggingHandler().emit(logging.makeLogRecord({"msg": "hello"}))
         with mtel.Emitter("other", sink=other.append).scope(file_id="F43"):
+            assert [event["name"] for event in events] == ["log"]
+            provider.force_flush()
+            assert [event["name"] for event in events] == ["log"]
+            span.set_attribute("count", 2)
             span.add_event("indexed")
             span.end()
     finally:
         provider.shutdown()
     assert not other
-    assert [e["name"] for e in events] == ["span.started", "log", "indexed", "span.ended"]
+    assert [e["name"] for e in events] == ["log", "span.started", "indexed", "span.ended"]
     assert all(e["context"]["file_id"] == "F42" for e in events)
+    assert "count" not in events[1]["body"]["attributes"]
+    assert events[3]["body"]["attributes"]["count"] == 2
+    expected = int(span.get_span_context().trace_flags)
+    assert events[1]["body"]["trace_flags"] == events[3]["body"]["trace_flags"] == expected
+
+
+def test_init_once_and_string_context():
+    records = []
+    mtel.init("comments", sink=records.append)
+    with pytest.raises(RuntimeError):
+        mtel.init("other")
+    for value in (42, True, None, [], {"id": 7}):
+        with pytest.raises(TypeError), mtel.scope(user_id=value):
+            pytest.fail("invalid context")
+    with mtel.scope(user_id="42"):
+        mtel.event("posted", count=2)
+    assert records[0]["source"]["service"] == "comments"
+    assert records[0]["context"] == {"user_id": "42"}
+    assert records[0]["body"] == {"count": 2}
+
+
+def test_fanout_checks_names_before_building_and_filters_each_branch(monkeypatch):
+    clock = []
+    monkeypatch.setattr(mtel._core, "time_ns", lambda: clock.append(1) or 1)
+    plain, enriched, accepted = [], [], []
+    sink = mtel.MultiSink(
+        mtel.NameFilterSink(plain.append, lambda name: name == "sent"),
+        mtel.TraceIdSink(
+            mtel.NameFilterSink(
+                mtel.FilterSink(enriched.append, lambda event: event["body"]["ok"]),
+                lambda name: name == "sent",
+            )
+        ),
+        mtel.NameFilterSink(accepted.append, lambda name: name == "posted"),
+    )
+    emitter = mtel.Emitter("app", sink=sink)
+    with mtel.Propagation().receive(
+        [("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]
+    ):
+        emitter.event("skipped")
+        assert not clock
+        emitter.event("posted")
+        emitter.event("sent", ok=True)
+        emitter.event("sent", ok=False)
+    assert len(clock) == 3
+    assert len(accepted) == len(enriched) == 1
+    assert len(plain) == 2
+    assert plain[0]["context"] == {}
+    assert enriched[0]["context"] == {"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"}
+
+
+def test_failing_sink_does_not_mutate_or_interrupt_siblings():
+    captured = []
+
+    def fail(event):
+        event["body"]["ids"].clear()
+        raise RuntimeError("offline")
+
+    mtel.Emitter("app", sink=mtel.MultiSink(fail, captured.append)).event("posted", ids=[1])
+    assert captured[0]["body"] == {"ids": [1]}

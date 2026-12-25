@@ -5,7 +5,7 @@ from collections import deque
 from contextlib import AbstractContextManager, suppress
 from threading import Condition, Thread
 
-from ._core import Event, _delivering, _Source
+from ._core import Event, _delivering
 
 _BATCH_SIZE = 256
 _BUFFER_BYTES = 8 * 1024 * 1024
@@ -43,14 +43,16 @@ class BatchSink(AbstractContextManager):
             return self._dropped
 
     def __call__(self, event: Event) -> None:
-        source = event["source"]
-        if isinstance(source, _Source) and source.trace:
-            trace_id, span_id, _ = source.trace
-            fields = {"trace_id": f"{trace_id:032x}", "span_id": f"{span_id:016x}"}
-            event = {**event, "context": {**fields, **event["context"]}}
         row = None
         with suppress(Exception):
-            row = json.dumps(event, default=str, allow_nan=False, separators=(",", ":"))
+            canonical = {
+                "time": event["time"],
+                "name": event["name"],
+                "body": event["body"],
+                "source": event["source"],
+                "context": event["context"],
+            }
+            row = json.dumps(canonical, default=str, allow_nan=False, separators=(",", ":"))
         with self._condition:
             if (
                 row is None

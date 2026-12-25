@@ -15,7 +15,7 @@ from monotelemetry.grpc import (
 def test_sync_grpc_scope():
     records = []
     mtel.init("notifications", sink=records.append)
-    policy = mtel.Propagation("user_id", "post_id")
+    policy = mtel.Propagation()
     server = grpc.server(ThreadPoolExecutor(2), interceptors=[ServerInterceptor(policy)])
 
     def notify(request, context):
@@ -45,7 +45,7 @@ def test_sync_grpc_scope():
         with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
             client = grpc.intercept_channel(channel, ClientInterceptor(policy))
             send = client.unary_unary("/Comments/Notify")
-            with mtel.scope(user_id="U7", post_id="P42", private="yes"):
+            with mtel.scope(user_id="U7", post_id="P42", project_id="C9"):
                 assert send(b"U2", metadata=(("baggage", "user_id=U9"),), timeout=5) == b"U2"
             with mtel.scope(user_id="U1"):
                 assert client.stream_unary("/Comments/Batch")(iter([b"U2"]), timeout=5) == b"U2"
@@ -56,7 +56,7 @@ def test_sync_grpc_scope():
             assert send(b"U5", timeout=5) == b"U5"
     finally:
         server.stop(0).wait()
-    assert records[0]["context"] == {"user_id": "U9", "post_id": "P42"}
+    assert records[0]["context"] == {"user_id": "U9", "post_id": "P42", "project_id": "C9"}
     assert [r["context"] for r in records[1:4]] == [{"user_id": "U1"}] * 3
     assert records[4]["context"] == {}
 
@@ -66,7 +66,7 @@ def test_async_grpc_stream():
     mtel.init("notifications", sink=records.append)
 
     async def run():
-        policy = mtel.Propagation("comment_id")
+        policy = mtel.Propagation()
         server = grpc.aio.server(interceptors=[AsyncServerInterceptor(policy)])
 
         async def notify(requests, context):
@@ -125,3 +125,19 @@ def test_async_grpc_stream():
     assert sorted(r["context"]["comment_id"] for r in records[4:]) == ["C1", "C2"]
     for row in records[4:]:
         assert row["body"]["recipient_id"] == row["context"]["comment_id"]
+
+
+def test_interceptor_scopes_dispatch_and_delayed_handlers_separately():
+    server = ServerInterceptor()
+
+    class Details:
+        invocation_metadata = (("baggage", "user_id=U7"),)
+
+    def dispatch(_):
+        assert mtel.context() == {"user_id": "U7"}
+        return grpc.unary_unary_rpc_method_handler(lambda *_: mtel.context())
+
+    handler = server.intercept_service(dispatch, Details())
+    assert mtel.context() == {}
+    assert handler.unary_unary(None, None) == {"user_id": "U7"}
+    assert mtel.context() == {}

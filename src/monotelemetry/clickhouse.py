@@ -13,7 +13,7 @@ class ClickHouseSink(BatchSink):
     def _write(self, rows: list[str]) -> None:
         self._client.raw_insert(
             self._table,
-            column_names=("time", "name", "source", "context", "body"),
+            column_names=("time", "name", "body", "source", "context"),
             insert_block="\n".join(rows),
             fmt="JSONEachRow",
             settings={

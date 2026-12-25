@@ -85,9 +85,9 @@ def test_snowflake_events(warehouse):
     event = mtel.Event(
         time="2026-05-14T09:14:08.123456789Z",
         name="comment.posted",
+        body={"mentions": 2, "details": [True, None, {"text": "O'Brien 的评论 50%"}]},
         source={"service": "comments", "version": "2.4.1"},
         context={"user_id": "U7", "comment_id": "C9"},
-        body={"mentions": 2, "details": [True, None, {"text": "O'Brien 的评论 50%"}]},
     )
     with SnowflakeSink(connection) as sink:
         sink(event)
@@ -99,14 +99,15 @@ def test_snowflake_events(warehouse):
     assert not connection.is_closed()
     [query] = queries
     sql = " ".join(query["sqlText"].split())
-    assert sql.startswith("INSERT INTO IDENTIFIER(?) (time, name, source, context, body)")
+    assert sql.startswith("INSERT INTO IDENTIFIER(?) (time, name, body, source, context)")
     assert """TO_TIMESTAMP_NTZ(value:time::STRING, 'YYYY-MM-DD"T"HH24:MI:SS.FF9"Z"')""" in sql
-    assert "value:name::STRING, value:source, value:context, value:body" in sql
+    assert "value:name::STRING, value:body, value:source, value:context" in sql
     assert "FLATTEN(INPUT => PARSE_JSON(?))" in sql
     assert "comment.posted" not in sql
     assert query["bindings"]["1"] == {"type": "TEXT", "value": "events"}
     comment, notification = json.loads(query["bindings"]["2"]["value"])
     assert comment == event
+    assert list(notification) == ["time", "name", "body", "source", "context"]
     assert notification["name"] == "notification.sent"
     assert notification["source"]["service"] == "notifications"
     assert notification["context"] == {"comment_id": "C9"}
@@ -118,8 +119,7 @@ def test_snowflake_refused_and_unconfirmed_writes(warehouse, caplog):
     tables = ["analytics.public.missing", "empty"]
     for table in tables:
         with SnowflakeSink(connection, table) as sink:
-            mtel.init("notifications", sink=sink)
-            mtel.event("notification.sent", recipient_id="U2")
+            mtel.Emitter("notifications", sink=sink).event("notification.sent", recipient_id="U2")
             assert not sink.flush()
         assert sink.dropped == 1
         assert not connection.is_closed()

@@ -50,8 +50,7 @@ def test_scopedb_ingest():
             mtel.event("comment.saved")
         assert sink.dropped == 0
         with ScopeDBSink(client) as other:
-            mtel.init("notifications", sink=other)
-            mtel.event("notification.sent", recipient_id="U2")
+            mtel.Emitter("notifications", sink=other).event("notification.sent", recipient_id="U2")
     custom = "/v1/catalog/databases/analytics/schemas/app/tables/events/ingest"
     default = "/v1/catalog/databases/scopedb/schemas/public/tables/events/ingest"
     assert requests == [("POST", custom), ("POST", custom), ("POST", default)]

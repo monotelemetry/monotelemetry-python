@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from inspect import signature
 from uuid import UUID
 
@@ -21,6 +22,7 @@ from fastapi.responses import Response as HTTPResponse
 from flask import Flask, Response
 from flask import request as flask_request
 from loguru import logger as loguru
+from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
@@ -42,8 +44,27 @@ from werkzeug.serving import make_server
 
 import monotelemetry as mtel
 from monotelemetry.http import ASGI, WSGI, httpx_hooks, mount_requests
-from monotelemetry.otlp import OTLP
+from monotelemetry.otlp import OtelSink
 from monotelemetry.tracing import SpanEventProcessor
+
+if find_spec("opentelemetry.logs") is not None:
+    from opentelemetry.sdk.logs import LoggerProvider, LogRecordProcessor
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+else:
+    from opentelemetry.sdk._logs import LoggerProvider, LogRecordProcessor
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+
+@contextmanager
+def otlp_sink(endpoint=None, headers=None):
+    provider = LoggerProvider(resource=Resource({}), shutdown_on_exit=False)
+    provider.add_log_record_processor(
+        BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, headers=headers))
+    )
+    try:
+        yield OtelSink(provider)
+    finally:
+        provider.shutdown()
 
 
 @contextmanager
@@ -77,7 +98,7 @@ def test_notifications_to_otlp(monkeypatch):
             self.end_headers()
 
     app = FastAPI()
-    app.add_middleware(ASGI, propagation=mtel.Propagation("user_id", "comment_id", "post_id"))
+    app.add_middleware(ASGI, propagation=mtel.Propagation())
 
     @app.post("/notify/{recipient}")
     async def notify(recipient: str):
@@ -97,27 +118,30 @@ def test_notifications_to_otlp(monkeypatch):
         await asyncio.create_task(send())
         return mtel.context()
 
-    outgoing = mtel.Propagation("user_id", "comment_id", "post_id", "unaccepted")
+    outgoing = mtel.Propagation()
     with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
             monkeypatch.delenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", raising=False)
-            monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", f"127.0.0.1:{server.server_port}")
-            with OTLP() as sink, serve(app) as base:
+            monkeypatch.setenv(
+                "OTEL_EXPORTER_OTLP_ENDPOINT", f"http://127.0.0.1:{server.server_port}"
+            )
+            with otlp_sink() as sink, serve(app) as base:
                 mtel.init("notifications", sink=sink, instance_id="worker-1")
                 with httpx.Client(base_url=base, event_hooks=httpx_hooks(outgoing)) as client:
-                    with mtel.scope(user_id="U7", local="secret", unaccepted="local"):
+                    with mtel.scope(user_id="U7", tenant_id="T9", request_id="R3"):
                         with mtel.scope(post_id="P42", comment_id="中文, = 50%"):
                             result = client.post("/notify/U2").json()
                             assert result == {
                                 "user_id": "U7",
                                 "comment_id": "中文, = 50%",
+                                "tenant_id": "T9",
+                                "request_id": "R3",
                                 "post_id": "P42",
                             }
                         assert "post_id" not in mtel.context()
                     assert client.post("/notify/U5").json() == {}
-            assert sink.dropped == 0
         finally:
             server.shutdown()
             thread.join()
@@ -166,7 +190,7 @@ def test_parallel_requests_and_redirects():
     records = []
     mtel.init("comments", sink=records.append)
     app = FastAPI()
-    policy = mtel.Propagation("user_id")
+    policy = mtel.Propagation()
     app.add_middleware(ASGI, propagation=policy)
     external = FastAPI()
 
@@ -208,6 +232,7 @@ def test_parallel_requests_and_redirects():
         asyncio.run(run())
     assert sorted(item["context"]["user_id"] for item in records[:2]) == ["U7", "U9"]
     assert records[2]["context"] == {"user_id": "U3"}
+    assert all(record["context"]["tag"] == "abc" for record in records[:2])
     assert records[3]["context"] == {}
     assert records[3]["body"] == {"characters": 128}
     assert records[3]["source"]["service"] == "comments"
@@ -230,16 +255,16 @@ def test_requests_session_mounts_on_one_origin_only():
         return request.headers.get("baggage")
 
     with serve(internal) as base, serve(external) as other, requests.Session() as client:
-        mount_requests(client, base, mtel.Propagation("product_id"))
-        with mtel.scope(product_id="P42", private="never"):
-            assert client.get(base + "/local", timeout=5).json() == "product_id=P42"
+        mount_requests(client, base, mtel.Propagation())
+        with mtel.scope(product_id="P42", user_id="U7"):
+            assert client.get(base + "/local", timeout=5).json() == "product_id=P42,user_id=U7"
             assert client.get(base + "/next", timeout=5).json() is None
         assert client.get(base + "/local", timeout=5).json() is None
 
 
 def test_flask_stream_and_custom_otlp_path():
     app = Flask(__name__)
-    policy = mtel.Propagation("post_id")
+    policy = mtel.Propagation()
     app.wsgi_app = WSGI(app.wsgi_app, propagation=policy)
     records = []
 
@@ -267,7 +292,7 @@ def test_flask_stream_and_custom_otlp_path():
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
         try:
-            with OTLP(base + "/ingest/logs") as sink, requests.Session() as client:
+            with otlp_sink(base + "/ingest/logs") as sink, requests.Session() as client:
                 mtel.init("comments", sink=sink)
                 mount_requests(client, base, policy)
                 with mtel.scope(post_id="P42"):
@@ -277,7 +302,6 @@ def test_flask_stream_and_custom_otlp_path():
             server.shutdown()
             thread.join()
 
-    assert sink.dropped == 1
     assert [r.event_name for r in records] == ["comment.sent"]
     attrs = {item.key: item.value for item in records[0].attributes}
     context = {item.key: item.value for item in attrs["context"].kvlist_value.values}
@@ -299,10 +323,12 @@ def collect_logs(resources=None):
                 records.extend(stream.log_records)
         return HTTPResponse(media_type="application/x-protobuf")
 
-    with serve(collector) as base, OTLP(base) as sink:
-        mtel.init("comments", sink=sink)
+    with (
+        serve(collector) as base,
+        otlp_sink(base + "/v1/logs") as sink,
+        mtel.Emitter("comments", sink=sink).scope(),
+    ):
         yield records, sink
-    assert sink.dropped == 0
 
 
 def test_otlp_correlates_only_with_an_active_valid_span():
@@ -528,7 +554,7 @@ def test_buffered_logging_preserves_native_levels_and_user_fields():
     assert empty.body.string_value == "comment.accepted"
     assert len(records) == len(events)
     for level, event, record in zip(levels, json.loads(json.dumps(events)), records, strict=True):
-        assert set(event) == {"time", "name", "source", "context", "body"}
+        assert list(event) == ["time", "name", "body", "source", "context"]
         assert event["name"] == record.event_name == "comment.accepted"
         assert event["body"] == {
             "message": f"Accepted {level}",
@@ -662,14 +688,14 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         provider.shutdown()
     assert [r.event_name for r in records] == [
         "span.started",
-        "span.started",
         "comment.persisted",
         "span.ended",
+        "span.started",
         "span.ended",
     ]
-    assert [r.time_unix_nano - start for r in records] == [0, 5, 7, 9, 10]
+    assert [r.time_unix_nano - start for r in records] == [5, 7, 9, 0, 10]
     for index, record in enumerate(records):
-        identity = (parent if index in (0, 4) else child).get_span_context()
+        identity = (parent if index in (3, 4) else child).get_span_context()
         attrs = {item.key: item.value for item in record.attributes}
         context = fields(attrs["context"])
         assert context["post_id"].string_value == "P42"
@@ -679,13 +705,13 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         assert fields(attrs["source"]) == {}
         body = fields(attrs["body"])
         assert "duration_ms" not in body
-        if index == 2:
+        if index == 1:
             assert body == {}
             assert attrs["id"].int_value == 1
             assert attrs["code.file.path"].string_value == "comments.py"
             assert attrs["code.line.number"].int_value == 7
             continue
-        if index in (0, 4):
+        if index in (3, 4):
             assert body["kind"].string_value == "server"
             assert body["span_name"].string_value == "ingress"
             assert "parent_span_id" not in body
@@ -694,15 +720,15 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
             continue
         assert body["kind"].string_value == "client"
         assert body["span_name"].string_value == "write"
-        assert body["parent_span_id"].string_value == records[0].span_id.hex()
-        if index == 3:
+        assert body["parent_span_id"].string_value == records[3].span_id.hex()
+        if index == 2:
             assert body["status"].string_value == "error"
             assert body["status_message"].string_value == "busy"
             assert "attributes" not in body
             assert attrs["rows"].int_value == 3
             link = fields(body["links"].array_value.values[0])
-            assert link["trace_id"].string_value == records[0].trace_id.hex()
-            assert link["span_id"].string_value == records[0].span_id.hex()
+            assert link["trace_id"].string_value == records[3].trace_id.hex()
+            assert link["span_id"].string_value == records[3].span_id.hex()
             assert fields(link["attributes"])["rel"].string_value == "request"
 
 
@@ -854,14 +880,14 @@ def test_resource_aliases_and_colon_separated_locations():
     ]:
         mtel.event("comment.saved")
         captured[-1]["source"]["location"] = path
-    mtel.init(
+    second = mtel.Emitter(
         "comments",
         sink=captured.append,
         env="staging",
         process_id="unknown",
         **{"deployment.environment.name": "prod"},
     )
-    mtel.event("comment.saved")
+    second.event("comment.saved")
     captured[-1]["source"]["location"] = "unavailable"
     resources = []
     with collect_logs(resources) as (records, sink):
@@ -907,7 +933,7 @@ def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
     captured = []
     node = {"id": 17, "roles": ["api", "worker"], "active": True}
     mtel.init("comments", sink=captured.append, process_id=173, region=node, version=False)
-    with mtel.scope(post_id=42), capture_logger("comments", mtel.LoggingHandler()) as logger:
+    with mtel.scope(post_id="42"), capture_logger("comments", mtel.LoggingHandler()) as logger:
         logger.warning("Saved", extra={"n": 1})
     captured[0]["source"]["location"] = {"line": 12}
     original = deepcopy(captured[0])
@@ -1050,20 +1076,18 @@ def test_otlp_environment_paths_and_headers(monkeypatch):
         monkeypatch.delenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", raising=False)
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", base + "/otlp/")
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-workspace=project%20alpha")
-        with OTLP() as sink:
-            mtel.init("comments", sink=sink)
-            mtel.event("comment.posted")
+        with otlp_sink() as sink:
+            mtel.Emitter("comments", sink=sink).event("comment.posted")
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", base)
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "x-workspace=project%2Bbeta")
-        with OTLP() as sink:
-            mtel.init("comments", sink=sink)
-            mtel.event("comment.replied")
-        with OTLP(base + "/ingest", headers={"x-workspace": "custom"}) as sink:
-            mtel.init("comments", sink=sink)
-            mtel.event("comment.hidden")
-        with OTLP(base) as sink:
-            mtel.init("comments", sink=sink)
-            mtel.event("comment.deleted")
+        with otlp_sink() as sink:
+            mtel.Emitter("comments", sink=sink).event("comment.replied")
+        with otlp_sink(base + "/ingest", headers={"x-workspace": "custom"}) as sink:
+            mtel.Emitter("comments", sink=sink).event("comment.hidden")
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_HEADERS")
+        with otlp_sink(base + "/v1/logs") as sink:
+            mtel.Emitter("comments", sink=sink).event("comment.deleted")
     assert received == [
         ("/otlp/v1/logs", "project alpha"),
         ("/", "project+beta"),
@@ -1093,3 +1117,83 @@ def test_replayed_events_with_rfc3339_offsets():
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
         assert fields(fields(attrs["body"])["counts"])["1"].int_value == 5
+
+
+def test_redirects_strip_all_propagation_headers_until_the_chain_ends():
+    first, second = FastAPI(), FastAPI()
+    observed = []
+    parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    headers = {"traceparent": parent, "tracestate": "vendor=one", "baggage": "post_id=P42"}
+
+    def record(request):
+        observed.append(
+            {name: request.headers[name] for name in headers if name in request.headers}
+        )
+
+    @first.get("/start")
+    async def start():
+        return RedirectResponse("/local")
+
+    @first.get("/local")
+    async def local(request: Request):
+        record(request)
+        return RedirectResponse(other + "/remote")
+
+    @second.get("/remote")
+    async def remote(request: Request):
+        record(request)
+        return RedirectResponse(base + "/back")
+
+    @first.get("/back")
+    async def back(request: Request):
+        record(request)
+        return "ok"
+
+    with (
+        serve(first) as base,
+        serve(second) as other,
+        requests.Session() as session,
+        httpx.Client(event_hooks=httpx_hooks(), follow_redirects=True) as client,
+    ):
+        mount_requests(session, base)
+        with mtel.Propagation().receive(headers.items()):
+            for send in (client.get, session.get):
+                assert send(base + "/start", timeout=5).json() == "ok"
+                assert observed == [headers, {}, {}]
+                observed.clear()
+                assert send(base + "/start", headers=headers, timeout=5).json() == "ok"
+                assert observed == [headers, {}, {}]
+                observed.clear()
+
+
+def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
+    records = []
+    deliveries = []
+    logger = logging.getLogger("mtel.test.export")
+    handler = mtel.LoggingHandler()
+    logger.addHandler(handler)
+
+    class Processor(LogRecordProcessor):
+        def on_emit(self, entry):
+            deliveries.append(entry.log_record.event_name)
+            logger.warning("exporting")
+
+        def shutdown(self, timeout_millis=30000):
+            deliveries.append("closed")
+
+        def force_flush(self, timeout_millis=30000):
+            deliveries.append("flushed")
+            return True
+
+    provider = LoggerProvider(shutdown_on_exit=False)
+    provider.add_log_record_processor(Processor())
+    try:
+        mtel.init("comments", sink=mtel.MultiSink(records.append, OtelSink(provider)))
+        mtel.event("comment.posted")
+        assert deliveries == ["comment.posted"]
+        assert [event["name"] for event in records] == ["comment.posted"]
+        assert provider.force_flush()
+    finally:
+        provider.shutdown()
+        logger.removeHandler(handler)
+    assert deliveries == ["comment.posted", "flushed", "closed"]

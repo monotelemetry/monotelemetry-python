@@ -1,29 +1,64 @@
+import inspect
+from functools import wraps
+
 import grpc
 
-from ._core import _fields
-from .propagation import Propagation
+from .propagation import Propagation, _bind
 
 
 class _Server:
-    def __init__(self, propagation: Propagation):
-        self.propagation = propagation
+    def __init__(self, propagation: Propagation | None = None):
+        self.propagation = propagation or Propagation()
 
-    def _extract(self, details):
-        metadata = details.invocation_metadata or ()
-        headers = (v for k, v in metadata if k == "baggage" and isinstance(v, str))
-        _fields.set(self.propagation.extract(*headers))
+    def _wrap(self, handler, scope):
+        if not isinstance(handler, grpc.RpcMethodHandler):
+            return handler
+        request = "stream" if handler.request_streaming else "unary"
+        response = "stream" if handler.response_streaming else "unary"
+        kind = f"{request}_{response}"
+        call = getattr(handler, kind)
+        if inspect.isasyncgenfunction(call):
+
+            @wraps(call)
+            async def wrapped(*args, **kwargs):
+                with _bind(*scope):
+                    async for item in call(*args, **kwargs):
+                        yield item
+        elif inspect.iscoroutinefunction(call):
+
+            @wraps(call)
+            async def wrapped(*args, **kwargs):
+                with _bind(*scope):
+                    return await call(*args, **kwargs)
+        elif handler.response_streaming:
+
+            @wraps(call)
+            def wrapped(*args, **kwargs):
+                with _bind(*scope):
+                    yield from call(*args, **kwargs)
+        else:
+
+            @wraps(call)
+            def wrapped(*args, **kwargs):
+                with _bind(*scope):
+                    return call(*args, **kwargs)
+
+        factory = getattr(grpc, f"{kind}_rpc_method_handler")
+        return factory(wrapped, handler.request_deserializer, handler.response_serializer)
 
 
 class ServerInterceptor(_Server, grpc.ServerInterceptor):
     def intercept_service(self, continuation, handler_call_details):
-        self._extract(handler_call_details)
-        return continuation(handler_call_details)
+        scope = self.propagation._incoming(handler_call_details.invocation_metadata or ())
+        with _bind(*scope):
+            return self._wrap(continuation(handler_call_details), scope)
 
 
 class AsyncServerInterceptor(_Server, grpc.aio.ServerInterceptor):
     async def intercept_service(self, continuation, handler_call_details):
-        self._extract(handler_call_details)
-        return await continuation(handler_call_details)
+        scope = self.propagation._incoming(handler_call_details.invocation_metadata or ())
+        with _bind(*scope):
+            return self._wrap(await continuation(handler_call_details), scope)
 
 
 class _Details(grpc.ClientCallDetails):
@@ -36,16 +71,15 @@ class _Details(grpc.ClientCallDetails):
 
 
 class _Client:
-    def __init__(self, propagation: Propagation):
-        self.propagation = propagation
+    def __init__(self, propagation: Propagation | None = None):
+        self.propagation = propagation or Propagation()
 
     def _call(self, continuation, details, request):
         metadata = details.metadata or ()
-        header = ",".join(v for k, v in metadata if k == "baggage" and isinstance(v, str))
-        value = self.propagation.inject(header)
-        if value != header:
-            items = [(k, v) for k, v in metadata if k != "baggage"]
-            items.append(("baggage", value))
+        added = self.propagation.inject_headers(metadata)
+        if added:
+            items = [(k, v) for k, v in metadata if k not in added]
+            items.extend(added.items())
             if isinstance(details, grpc.aio.ClientCallDetails):
                 details = grpc.aio.ClientCallDetails(
                     details.method,
@@ -99,5 +133,5 @@ class _StreamStream(_Client, grpc.aio.StreamStreamClientInterceptor):
         return await self._call(continuation, client_call_details, request_iterator)
 
 
-def aio_client_interceptors(propagation: Propagation):
+def aio_client_interceptors(propagation: Propagation | None = None):
     return [cls(propagation) for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)]

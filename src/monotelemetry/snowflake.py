@@ -3,9 +3,9 @@ from snowflake.connector import SnowflakeConnection
 from ._database import BatchSink, json_array, validate_table
 
 _INSERT = """
-    INSERT INTO IDENTIFIER(?) (time, name, source, context, body)
+    INSERT INTO IDENTIFIER(?) (time, name, body, source, context)
     SELECT TO_TIMESTAMP_NTZ(value:time::STRING, 'YYYY-MM-DD"T"HH24:MI:SS.FF9"Z"'),
-           value:name::STRING, value:source, value:context, value:body
+           value:name::STRING, value:body, value:source, value:context
     FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))
 """
 

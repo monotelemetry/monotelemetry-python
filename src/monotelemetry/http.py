@@ -1,31 +1,35 @@
 from urllib.parse import urlsplit
 
-from ._core import _activate
 from .propagation import Propagation
 
 
 class ASGI:
-    def __init__(self, app, *, propagation: Propagation):
+    def __init__(self, app, *, propagation: Propagation | None = None):
         self.app = app
-        self.propagation = propagation
+        self.propagation = propagation or Propagation()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         headers = (
-            value.decode("latin-1") for key, value in scope["headers"] if key.lower() == b"baggage"
+            (key.decode("latin-1"), value.decode("latin-1")) for key, value in scope["headers"]
         )
-        with _activate(self.propagation.extract(*headers)):
+        with self.propagation.receive(headers):
             return await self.app(scope, receive, send)
 
 
 class WSGI:
-    def __init__(self, app, *, propagation: Propagation):
+    def __init__(self, app, *, propagation: Propagation | None = None):
         self.app = app
-        self.propagation = propagation
+        self.propagation = propagation or Propagation()
 
     def __call__(self, environ, start_response):
-        with _activate(self.propagation.extract(environ.get("HTTP_BAGGAGE", ""))):
+        headers = (
+            (name, environ["HTTP_" + name])
+            for name in ("BAGGAGE", "TRACEPARENT", "TRACESTATE")
+            if "HTTP_" + name in environ
+        )
+        with self.propagation.receive(headers):
             response = self.app(environ, start_response)
             try:
                 for chunk in response:
@@ -35,8 +39,12 @@ class WSGI:
                     response.close()
 
 
-def httpx_hooks(propagation: Propagation, *, asynchronous: bool = False, origin: str | None = None):
+def httpx_hooks(
+    propagation: Propagation | None = None, *, asynchronous: bool = False, origin: str | None = None
+):
     from httpx import URL
+
+    propagation = propagation or Propagation()
 
     target = None
     if origin is not None:
@@ -48,20 +56,23 @@ def httpx_hooks(propagation: Propagation, *, asynchronous: bool = False, origin:
     def inject(request):
         destination = request.url.scheme, request.url.host, request.url.port
         if request.extensions.setdefault("monotelemetry.origin", destination) != destination:
-            request.headers.pop("baggage", None)
+            request.extensions["monotelemetry.origin"] = None
+            for key in ("baggage", "traceparent", "tracestate"):
+                request.headers.pop(key, None)
             return
         if target is not None and destination != target:
             return
-        existing = request.headers.get("baggage", "")
-        previous = request.extensions.get("monotelemetry.baggage")
-        if previous and existing == previous[1]:
-            existing = previous[0]
-        baggage = propagation.inject(existing)
-        request.extensions["monotelemetry.baggage"] = existing, baggage
-        if baggage:
-            request.headers["baggage"] = baggage
-        else:
-            request.headers.pop("baggage", None)
+        for key, (before, after) in request.extensions.pop("monotelemetry.injected", {}).items():
+            if request.headers.get(key) == after:
+                if before is None:
+                    request.headers.pop(key, None)
+                else:
+                    request.headers[key] = before
+        added = propagation.inject_headers(request.headers.items())
+        request.extensions["monotelemetry.injected"] = {
+            key: (request.headers.get(key), value) for key, value in added.items()
+        }
+        request.headers.update(added)
 
     async def async_inject(request):
         inject(request)
@@ -69,19 +80,44 @@ def httpx_hooks(propagation: Propagation, *, asynchronous: bool = False, origin:
     return {"request": [async_inject if asynchronous else inject]}
 
 
-def mount_requests(session, origin: str, propagation: Propagation) -> None:
+def mount_requests(session, origin: str, propagation: Propagation | None = None) -> None:
+    propagation = propagation or Propagation()
     target = urlsplit(origin)
-    if target.scheme not in {"http", "https"} or not target.hostname or target.username:
+    if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
         raise ValueError("Expected an HTTP origin")
     prefix = f"{target.scheme}://{target.netloc}/"
     adapter = session.get_adapter(prefix)
 
+    rebuild = session.rebuild_auth
+
+    def origin_of(url):
+        parts = urlsplit(url)
+        port = parts.port
+        return (
+            parts.scheme,
+            parts.hostname,
+            port if port is not None else (443 if parts.scheme == "https" else 80),
+        )
+
+    def redirect(request, response):
+        rebuild(request, response)
+        if getattr(response.request, "_mtel_cross_origin", False) or origin_of(
+            response.url
+        ) != origin_of(request.url):
+            request._mtel_cross_origin = True
+            for key in ("baggage", "traceparent", "tracestate"):
+                request.headers.pop(key, None)
+
+    session.rebuild_auth = redirect
+
     class Adapter:
         def send(self, request, **options):
-            baggage = propagation.inject(request.headers.get("baggage", ""))
-            if baggage:
+            if getattr(request, "_mtel_cross_origin", False):
+                return adapter.send(request, **options)
+            added = propagation.inject_headers(request.headers.items())
+            if added:
                 request = request.copy()
-                request.headers["baggage"] = baggage
+                request.headers.update(added)
             return adapter.send(request, **options)
 
         def close(self):
