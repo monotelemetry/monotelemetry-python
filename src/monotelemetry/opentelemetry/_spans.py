@@ -1,6 +1,6 @@
 from opentelemetry.sdk.trace import SpanProcessor
 
-from ._core import _activate, _current_emitter, _emit, _Source, _suppressed, context
+from .._core import _activate, _current_emitter, _emit, _Source, _suppressed, context
 
 
 def _source(span, attributes, *, event=False):

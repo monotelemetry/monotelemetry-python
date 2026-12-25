@@ -1,11 +1,13 @@
 import asyncio
 import logging
+import subprocess
+import sys
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 
 import monotelemetry as mtel
-from monotelemetry.tracing import SpanEventProcessor
+from monotelemetry.opentelemetry import SpanEventProcessor
 
 
 def test_local_emitter_precedence_and_restoration(monkeypatch):
@@ -58,6 +60,20 @@ def test_concurrent_emitters_keep_task_context():
         await asyncio.gather(run("one"), run("two"))
 
     asyncio.run(main())
+
+
+def test_span_capture_works_without_the_logs_sdk():
+    script = """
+import sys
+
+sys.modules["opentelemetry.sdk.logs"] = None
+sys.modules["opentelemetry.sdk._logs"] = None
+
+from monotelemetry.opentelemetry import SpanEventProcessor
+
+SpanEventProcessor()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_adapters_keep_emitter_when_span_ends_outside_scope():

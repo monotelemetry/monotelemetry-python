@@ -44,8 +44,7 @@ from werkzeug.serving import make_server
 
 import monotelemetry as mtel
 from monotelemetry.http import ASGI, WSGI, httpx_hooks, mount_requests
-from monotelemetry.otlp import OtelSink
-from monotelemetry.tracing import SpanEventProcessor
+from monotelemetry.opentelemetry import OpenTelemetrySink, SpanEventProcessor
 
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.sdk.logs import LoggerProvider, LogRecordProcessor
@@ -62,7 +61,7 @@ def otlp_sink(endpoint=None, headers=None):
         BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, headers=headers))
     )
     try:
-        yield OtelSink(provider)
+        yield OpenTelemetrySink(provider)
     finally:
         provider.shutdown()
 
@@ -1188,7 +1187,7 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
     provider = LoggerProvider(shutdown_on_exit=False)
     provider.add_log_record_processor(Processor())
     try:
-        mtel.init("comments", sink=mtel.MultiSink(records.append, OtelSink(provider)))
+        mtel.init("comments", sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider)))
         mtel.event("comment.posted")
         assert deliveries == ["comment.posted"]
         assert [event["name"] for event in records] == ["comment.posted"]

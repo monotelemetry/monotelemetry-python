@@ -16,8 +16,8 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util.types import AnyValue
 
-from ._core import Event, _Source
-from .logging import _LogBody
+from .._core import Event, _Source
+from ..logging import _LogBody
 
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.logs import LogRecord, SeverityNumber
@@ -220,7 +220,7 @@ def _encode(event: Event):
     return entry
 
 
-class OtelSink:
+class OpenTelemetrySink:
     def __init__(self, provider: LoggerProvider):
         self._provider = provider
 
