@@ -4,10 +4,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from urllib.parse import quote, unquote
 
-from ._core import Event, _activate, _current_span, _enabled, _fields, _Source
+from ._core import Event, _activate, _Bindings, _bindings, _enabled
+from ._otel import _current_span, _Source
 
 _RESERVED = {"trace_id", "span_id", "trace_flags", "traceId", "spanId", "traceFlags"}
 _VALID_KEY = re.compile(r"[a-zA-Z0-9!#$%&'*+.^_`|~-]+")
+_INVALID_VALUE = re.compile(r'[^\x21-\x7e]|["\\,;]|%(?![a-fA-F0-9]{2})')
 _PARENT = re.compile(r"[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(?:-[!-~]+)?")
 _STATE_KEY = re.compile(
     r"[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13}"
@@ -21,6 +23,18 @@ def _valid_key(key: str) -> bool:
         and key not in _RESERVED
         and key.lower() not in ("traceparent", "tracestate")
     )
+
+
+def _properties(parts: list[str]) -> str | None:
+    result = []
+    for part in parts:
+        key, sep, value = part.partition("=")
+        key = key.strip(" \t")
+        value = value.strip(" \t")
+        if not _VALID_KEY.fullmatch(key) or _INVALID_VALUE.search(value):
+            return None
+        result.append(f";{key}{sep}{value}")
+    return "".join(result)
 
 
 def _valid_state(state: str) -> bool:
@@ -41,10 +55,10 @@ def _valid_state(state: str) -> bool:
 
 
 @contextmanager
-def _bind(fields: dict[str, str], remote: tuple[str, str] | None):
+def _bind(bindings: _Bindings, remote: tuple[str, str] | None):
     token = _REMOTE.set(remote)
     try:
-        with _activate(fields):
+        with _activate(*bindings):
             yield
     finally:
         _REMOTE.reset(token)
@@ -57,7 +71,7 @@ class Propagation:
         self._trace = trace_context
 
     def inject(self, existing: str = "") -> str:
-        values = _fields.get({})
+        values, properties = _bindings()
         size = len(existing.encode("utf-8", errors="replace"))
         if size >= 8192:
             return existing
@@ -69,7 +83,7 @@ class Propagation:
             if not _valid_key(key) or len(value) > 8192:
                 continue
             try:
-                member = f"{key}={quote(value, safe='')}"
+                member = f"{key}={quote(value, safe='')}" + properties.get(key, "")
             except UnicodeEncodeError:
                 continue
             length = len(member) + int(size > 0)
@@ -80,26 +94,38 @@ class Propagation:
         return ",".join(([existing] if existing else []) + additional)
 
     def extract(self, *headers: str) -> dict[str, str]:
-        result = {}
+        return self._decode(headers).values
+
+    @staticmethod
+    def _decode(headers: Iterable[str]) -> _Bindings:
+        fields: dict[str, str] = {}
+        properties: dict[str, str] = {}
         size = count = 0
         for header in headers:
             if len(header) > 8192:
-                return {}
+                return _Bindings({}, {})
             size += len(header.encode("utf-8", errors="replace")) + int(count > 0)
             if size > 8192:
-                return {}
+                return _Bindings({}, {})
             for member in header.split(",", 64):
                 count += 1
                 if count > 64:
-                    return {}
-                key, sep, value = member.partition(";")[0].partition("=")
+                    return _Bindings({}, {})
+                pair, *parts = member.split(";")
+                key, sep, value = pair.partition("=")
                 key = key.strip(" \t")
-                if not sep or not _valid_key(key):
+                value = value.strip(" \t")
+                if not sep or not _valid_key(key) or _INVALID_VALUE.search(value):
                     continue
-                if re.search(r"%(?![a-fA-F0-9]{2})", value):
+                suffix = _properties(parts)
+                if suffix is None:
                     continue
-                result[key] = unquote(value.strip(" \t"))
-        return result
+                fields[key] = unquote(value)
+                if suffix:
+                    properties[key] = suffix
+                else:
+                    properties.pop(key, None)
+        return _Bindings(fields, properties)
 
     def _incoming(self, headers: Iterable[tuple[str, str]]):
         baggage, parents, states = [], [], []
@@ -113,7 +139,13 @@ class Propagation:
                 parents.append(value.strip(" \t"))
             elif key == "tracestate":
                 states.append(value)
-        fields = {**self.extract(*baggage), **_fields.get({})}
+        values, properties = self._decode(baggage)
+        local = _bindings()
+        for key in local.values:
+            properties.pop(key, None)
+        values.update(local.values)
+        properties.update(local.metadata)
+        fields = _Bindings(values, properties)
         if not self._trace or len(parents) != 1:
             return fields, None
         parent = parents[0]

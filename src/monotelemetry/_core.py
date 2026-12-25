@@ -9,14 +9,9 @@ from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from time import time_ns
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
-try:
-    from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
-    from opentelemetry.trace import get_current_span
-except ImportError:
-    get_current_span = None
-    get_value = None
+from ._otel import _Source, attach_span, instrumentation_suppressed
 
 
 class Event(TypedDict):
@@ -27,29 +22,19 @@ class Event(TypedDict):
     context: dict[str, str]
 
 
-class _Source(dict[str, Any]):
-    observed_ns: int
-    trace: tuple[int, int, int] | None = None
-    resource: tuple[str, dict] | None = None
-    scope: tuple[str, str, str, dict] | None = None
-    span_event: bool | None = None
-    dropped_attributes = 0
+class _Bindings(NamedTuple):
+    values: dict[str, str]
+    metadata: dict[str, str]
 
 
-def _current_span():
-    return get_current_span().get_span_context() if get_current_span else None
-
-
-_fields: ContextVar[dict[str, str]] = ContextVar("monotelemetry.context")
+_active: ContextVar[_Bindings] = ContextVar("monotelemetry.context")
 _delivering = ContextVar("monotelemetry.delivering", default=False)
 _stdout_lock = threading.Lock()
 _init_lock = threading.Lock()
 
 
 def _suppressed() -> bool:
-    return _delivering.get() or (
-        get_value is not None and bool(get_value(_SUPPRESS_INSTRUMENTATION_KEY))
-    )
+    return _delivering.get() or instrumentation_suppressed()
 
 
 def _stdout(record: Event) -> None:
@@ -146,17 +131,27 @@ def init(service: str, *, sink: Sink = _stdout, **source: Any) -> None:
         _default = Emitter(service, sink=sink, **source)
 
 
+def _bindings() -> _Bindings:
+    return _active.get(None) or _Bindings({}, {})
+
+
 def context() -> dict[str, str]:
-    return _fields.get({}).copy()
+    return _bindings().values.copy()
 
 
 @contextmanager
-def _activate(fields: dict[str, str], *, inherit: bool = False) -> Iterator[None]:
-    token = _fields.set({**_fields.get({}), **fields} if inherit else fields)
+def _activate(
+    fields: dict[str, str], metadata: dict[str, str] | None = None, *, inherit: bool = False
+) -> Iterator[None]:
+    if inherit:
+        current = _bindings()
+        metadata = {key: value for key, value in current.metadata.items() if key not in fields}
+        fields = {**current.values, **fields}
+    token = _active.set(_Bindings(fields, metadata or {}))
     try:
         yield
     finally:
-        _fields.reset(token)
+        _active.reset(token)
 
 
 def scope(**fields: str):
@@ -203,12 +198,7 @@ def _emit(
         instant = datetime.fromtimestamp(seconds, timezone.utc)
         timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
         fields = context()
-        identity = span if span is not None else _current_span()
-        if identity and identity.is_valid:
-            origin.trace = identity.trace_id, identity.span_id, identity.trace_flags
-            if span is not None:
-                fields.setdefault("trace_id", f"{identity.trace_id:032x}")
-                fields.setdefault("span_id", f"{identity.span_id:016x}")
+        attach_span(origin, fields, span)
         record = Event(time=timestamp, name=name, body=body, source=origin, context=fields)
         emitter._sink(record)
     except Exception:

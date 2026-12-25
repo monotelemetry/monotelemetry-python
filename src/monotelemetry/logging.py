@@ -1,7 +1,8 @@
 import logging
 import os
 
-from ._core import _current_emitter, _current_span, _emit, _suppressed
+from ._core import _current_emitter, _emit, _suppressed
+from ._otel import _current_span
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
