@@ -21,7 +21,7 @@ def _source(span, attributes, *, event=False):
     if attributes:
         path = attributes.get("code.file.path") or attributes.get("code.filepath")
         line = attributes.get("code.line.number") or attributes.get("code.lineno")
-        if path and isinstance(line, int):
+        if isinstance(path, str) and path.strip() and type(line) is int and line > 0:
             source["location"] = f"{path}:{line}"
     return source
 

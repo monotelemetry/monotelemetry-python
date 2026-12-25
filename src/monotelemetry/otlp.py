@@ -110,9 +110,9 @@ def _encode(event: Event):
     resource = _resource(source, local)
     fields = event["context"].copy()
     attrs: dict[str, object] = {
-        "mtel.body": body,
-        "mtel.source": local,
-        "mtel.context": fields,
+        "body": body,
+        "source": local,
+        "context": fields,
     }
     component = source.get("component")
     if origin is not None and origin.scope:
@@ -128,7 +128,7 @@ def _encode(event: Event):
 
     severity = None
     text = None
-    content = None
+    content = event["name"]
     if isinstance(original, _LogBody):
         level = body.get("levelno")
         label = body.get("levelname")
@@ -143,17 +143,16 @@ def _encode(event: Event):
             text = body.pop("levelname")
         if isinstance(body.get("message"), str):
             content = body.pop("message")
-        if body.get("event_name") == event["name"]:
-            del body["event_name"]
         if original.function and not original.function.startswith("<"):
             attrs["code.function.name"] = original.function
         if isinstance(body.get("stack_info"), str):
             attrs["code.stacktrace"] = body.pop("stack_info")
+        if isinstance(body.get("exc_text"), str):
+            attrs["exception.stacktrace"] = body.pop("exc_text")
         if original.has_exception:
             for key, mapped in (
                 ("exc_type", "exception.type"),
                 ("exc_message", "exception.message"),
-                ("exception", "exception.stacktrace"),
             ):
                 if isinstance(body.get(key), str):
                     attrs[mapped] = body.pop(key)
@@ -167,7 +166,7 @@ def _encode(event: Event):
                 else:
                     remaining[key] = value
             if origin.span_event:
-                attrs["mtel.body"] = remaining
+                attrs["body"] = remaining
             elif remaining:
                 body["attributes"] = remaining
             else:
@@ -190,6 +189,10 @@ def _encode(event: Event):
             attrs.setdefault("code.line.number", number)
             if attrs["code.file.path"] == path and attrs["code.line.number"] == number:
                 del local["location"]
+                if attrs.get("code.filepath") == path:
+                    del attrs["code.filepath"]
+                if type(attrs.get("code.lineno")) is int and attrs["code.lineno"] == number:
+                    del attrs["code.lineno"]
 
     instant = event["time"]
     if instant.endswith(("Z", "z")):
