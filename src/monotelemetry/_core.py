@@ -243,6 +243,10 @@ class Emitter(AbstractContextManager):
         self._drain(close=False)
 
     def close(self) -> None:
+        global _default
+        with _init_lock:
+            if _default is self:
+                _default = None
         self._drain(close=True)
 
     def __exit__(self, exc_type, exc, traceback) -> None:

@@ -190,3 +190,24 @@ def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks():
         with pytest.raises(OSError, match="LookupError"), mtel.init("files", sink=outputs):
             mtel.event("file.uploaded")
         assert db.execute("SELECT name FROM events").fetchall() == [("file.uploaded",)]
+
+
+def test_default_emitter_is_released_when_its_sink_closes():
+    events = []
+    handler = mtel.LoggingHandler()
+    record = logging.makeLogRecord({"msg": "file ready"})
+    with duckdb.connect() as db:
+        db.execute(SCHEMA)
+        with mtel.init("uploads", sink=mtel.MultiSink(DuckDBSink(db), events.append)):
+            mtel.event("file.uploaded")
+        handler.handle(record)
+        mtel.event("file.orphaned")
+        with mtel.init("indexer", sink=DuckDBSink(db)):
+            handler.handle(record)
+            mtel.event("file.indexed")
+        assert [event["name"] for event in events] == ["file.uploaded"]
+        assert db.execute("SELECT source.service, name FROM events ORDER BY name").fetchall() == [
+            ("indexer", "file.indexed"),
+            ("uploads", "file.uploaded"),
+            ("indexer", "log"),
+        ]
