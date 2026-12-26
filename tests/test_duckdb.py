@@ -1,4 +1,5 @@
 import json
+import logging
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,8 +54,7 @@ def test_duckdb_field_queries():
             db.execute(SCHEMA)
             with DuckDBSink(db) as sink:
                 sink(COMMENT)
-                assert sink.flush()
-            assert sink.dropped == 0
+                sink.flush()
         with duckdb.connect(path, read_only=True) as db:
             assert db.execute("""
                 SELECT epoch_ns(time), body, source, context FROM events
@@ -101,18 +101,18 @@ def test_duckdb_recovers_after_failed_batches(caplog):
     with duckdb.connect() as db:
         with DuckDBSink(db) as sink:
             sink(COMMENT)
-            assert not sink.flush()
-            assert sink.dropped == 1
-            assert "DuckDBSink" in caplog.text
-            assert "CatalogException" in caplog.text
-            assert COMMENT["name"] not in caplog.text
+            with pytest.raises(
+                OSError, match="DuckDBSink.*1 unconfirmed.*CatalogException"
+            ) as error:
+                sink.flush()
+            assert COMMENT["name"] not in str(error.value)
             db.execute(SCHEMA)
             db.execute("CREATE UNIQUE INDEX event_names ON events (name)")
             sink(COMMENT)
             sink(COMMENT)
-            assert not sink.flush()
-            assert sink.dropped == 3
-            assert "ConstraintException" in caplog.text
+            with pytest.raises(OSError, match="2 unconfirmed.*ConstraintException"):
+                sink.flush()
+            assert "DuckDBSink" not in caplog.text
             mtel.init("notifications", version="2.4.0", sink=sink)
             with mtel.scope(comment_id="C9"):
                 mtel.event("notification.sent", recipient_id="U2")
@@ -137,13 +137,15 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
         app = mtel.init("worker", sink=mtel.MultiSink(bad, mtel.TraceIdSink(good)))
         for index in range(6):
             mtel.event("task.failed", index=index, error=TimeoutError("offline"))
-        assert not app.flush()
+        with pytest.raises(OSError, match="unconfirmed"):
+            app.flush()
         assert calls == 6
         assert db.execute("""
             SELECT body.index, body.error.exc_type, body.error.exc_message FROM events ORDER BY 1
         """).fetchall() == [(i, "TimeoutError", "offline") for i in (0, 2, 4)]
         app.event("task.finished", index=6)
-        assert not app.close()
+        with pytest.raises(OSError, match="unconfirmed"):
+            app.close()
         assert db.execute("SELECT count(*) FROM events").fetchone() == (4,)
 
 
@@ -154,3 +156,20 @@ def test_unreported_failures_do_not_hide_application_errors():
         with pytest.raises(ValueError, match="application"), DuckDBSink(db) as sink:
             sink(COMMENT)
             raise ValueError("application")
+
+
+def test_invalid_events_report_a_reason_without_body_data(caplog, monkeypatch):
+    with duckdb.connect() as db:
+        db.execute(SCHEMA)
+        sink = DuckDBSink(db)
+        app = mtel.init("comments", sink=sink)
+        logger = logging.getLogger("monotelemetry._database")
+        monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
+        app.event("comment.posted", value=float("nan"), text="private data")
+        with pytest.raises(OSError, match="DuckDBSink.*1 invalid or oversized") as error:
+            sink.flush()
+        assert "private data" not in str(error.value)
+        assert not caplog.records
+        app.event("comment.posted", value=1)
+        app.close()
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)

@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import threading
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -10,7 +11,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from time import time_ns
-from types import TracebackType
+from types import FunctionType, TracebackType
 from typing import Any, NamedTuple, TypedDict
 
 from ._otel import _Source, attach_span, instrumentation_suppressed
@@ -30,13 +31,13 @@ class _Bindings(NamedTuple):
 
 
 _active: ContextVar[_Bindings] = ContextVar("monotelemetry.context")
-_delivering = ContextVar("monotelemetry.delivering", default=False)
+_delivering: "ContextVar[bool | Emitter]" = ContextVar("monotelemetry.delivering", default=False)
 _stdout_lock = threading.Lock()
 _init_lock = threading.Lock()
 
 
 def _suppressed() -> bool:
-    return _delivering.get() or instrumentation_suppressed()
+    return bool(_delivering.get()) or instrumentation_suppressed()
 
 
 def _stdout(record: Event) -> None:
@@ -61,10 +62,44 @@ def _select(sink: Sink, name: str) -> Sink | None:
     return sink if _enabled(sink, name) else None
 
 
-def _finish(sink: Sink, *, close: bool) -> bool:
+class _Attempt:
+    error: type[Exception] | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        if isinstance(exc, Exception):
+            self.error = type(exc)
+            return True
+        return False
+
+
+@contextmanager
+def _isolate(output: object, action: str, owner: "Emitter | None" = None):
+    token = _delivering.set(owner) if owner is not None else None
+    try:
+        with _Attempt() as attempt:
+            yield
+        if attempt.error is not None:
+            emitter = _delivering.get()
+            if isinstance(emitter, Emitter):
+                name = (
+                    output.__name__ if isinstance(output, FunctionType) else type(output).__name__
+                )
+                with emitter._lock:
+                    emitter._failures[f"{name} {action} failed ({attempt.error.__name__})"] += 1
+    finally:
+        if token is not None:
+            _delivering.reset(token)
+
+
+def _finish(sink: Sink, *, close: bool, errors: list[str]) -> None:
+    from ._database import BatchSink
+
     pending = [sink]
     seen = set()
-    success = True
+    timed_out = False
     token = _delivering.set(True)
     try:
         while pending:
@@ -78,19 +113,30 @@ def _finish(sink: Sink, *, close: bool) -> bool:
             if isinstance(output, _Wrapper):
                 pending.append(output._sink)
                 continue
-            try:
+            if isinstance(output, BatchSink):
+                try:
+                    if close:
+                        output.close()
+                    else:
+                        output.flush()
+                except OSError as exc:
+                    errors.append(str(exc))
+                    timed_out |= isinstance(exc, TimeoutError)
+                continue
+            with _Attempt() as attempt:
                 finish = getattr(output, "close", None) if close else None
                 if finish is None:
                     finish = getattr(output, "flush", None)
                 if finish is not None and finish() is False:
-                    success = False
-            except Exception:
-                success = False
-                with suppress(Exception):
-                    logging.getLogger(__name__).exception("Could not drain MonoTelemetry sink")
+                    errors.append(f"{type(output).__name__} failed to drain")
+            if attempt.error is not None:
+                errors.append(f"{type(output).__name__} failed to drain ({attempt.error.__name__})")
+                timed_out |= issubclass(attempt.error, TimeoutError)
     finally:
         _delivering.reset(token)
-    return success
+    if errors:
+        error = TimeoutError if timed_out else OSError
+        raise error("\n".join(errors))
 
 
 class MultiSink:
@@ -105,27 +151,17 @@ class MultiSink:
     def _select(self, name: str) -> Sink | None:
         selected = []
         for sink in self._sinks:
-            try:
+            with _isolate(sink, "filter"):
                 target = _select(sink, name)
                 if target is not None:
                     selected.append(target)
-            except Exception:
-                with suppress(Exception):
-                    logging.getLogger(__name__).exception(
-                        "Could not filter MonoTelemetry event %s", name
-                    )
         return partial(self._deliver, selected) if selected else None
 
     @staticmethod
     def _deliver(sinks: list[Sink], event: Event) -> None:
         for sink in sinks:
-            try:
+            with _isolate(sink, "delivery"):
                 sink(deepcopy(event))
-            except Exception:
-                with suppress(Exception):
-                    logging.getLogger(__name__).exception(
-                        "Could not deliver MonoTelemetry event %s", event["name"]
-                    )
 
     def __call__(self, event: Event) -> None:
         target = self._select(event["name"])
@@ -179,6 +215,8 @@ class Emitter:
     def __init__(self, /, service: str, *, sink: Sink = _stdout, **source: Any):
         self._source = {"service": service, **deepcopy(source)}
         self._sink = sink
+        self._lock = threading.Lock()
+        self._failures: Counter[str] = Counter()
 
     @contextmanager
     def scope(self, /, **fields: str) -> Iterator["Emitter"]:
@@ -192,11 +230,20 @@ class Emitter:
     def event(self, name: str, /, **body: Any) -> None:
         _emit(self, name, body)
 
-    def flush(self) -> bool:
-        return _finish(self._sink, close=False)
+    def _drain(self, *, close: bool) -> None:
+        with self._lock:
+            errors = [
+                f"{reason} ({count} times)" if count > 1 else reason
+                for reason, count in self._failures.items()
+            ]
+            self._failures.clear()
+        _finish(self._sink, close=close, errors=errors)
 
-    def close(self) -> bool:
-        return _finish(self._sink, close=True)
+    def flush(self) -> None:
+        self._drain(close=False)
+
+    def close(self) -> None:
+        self._drain(close=True)
 
 
 _local = ContextVar[Emitter]("monotelemetry.emitter")
@@ -274,8 +321,7 @@ def _emit(
 ) -> None:
     if _delivering.get():
         return
-    token = _delivering.set(True)
-    try:
+    with _isolate(emitter._sink, "delivery", emitter):
         target = _select(emitter._sink, name)
         if target is None:
             return
@@ -301,8 +347,3 @@ def _emit(
         attach_span(origin, fields, span)
         record = Event(time=timestamp, name=name, body=body, source=origin, context=fields)
         target(record)
-    except Exception:
-        with suppress(Exception):
-            logging.getLogger(__name__).exception("Could not deliver MonoTelemetry event %s", name)
-    finally:
-        _delivering.reset(token)

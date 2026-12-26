@@ -230,3 +230,51 @@ def test_log_capture_handles_formatter_errors(monkeypatch):
     logger.warning("upload %s", Invalid())
     logger.warning("done")
     assert [row["body"]["message"] for row in captured] == ["done"]
+
+
+def test_emitter_reports_callback_failures_once_and_keeps_draining(caplog):
+    captured = []
+
+    def unavailable(event):
+        if event["name"] == "failed":
+            raise OSError("private details")
+
+    def enabled(name):
+        if name == "rejected":
+            raise ValueError("private details")
+        return True
+
+    app = mtel.Emitter(
+        "worker",
+        sink=mtel.MultiSink(mtel.NameFilterSink(unavailable, enabled), captured.append),
+    )
+    for _ in range(5):
+        app.event("failed")
+    with pytest.raises(OSError, match="unavailable.*OSError.*5 times") as error:
+        app.flush()
+    assert "private details" not in str(error.value)
+    app.event("saved")
+    app.flush()
+    app.event("rejected")
+    with pytest.raises(OSError, match="ValueError") as error:
+        app.close()
+    assert "private details" not in str(error.value)
+    assert not caplog.records
+    assert [item["name"] for item in captured] == ["failed"] * 5 + ["saved", "rejected"]
+
+
+def test_multiple_sinks_report_errors_together_without_logging(caplog):
+    def first(event):
+        raise ValueError()
+
+    def second(event):
+        raise PermissionError()
+
+    app = mtel.Emitter("test", sink=mtel.MultiSink(first, second))
+    app.event("comment.posted")
+    with pytest.raises(OSError) as failure:
+        app.flush()
+    assert "first delivery failed (ValueError)" in str(failure.value)
+    assert "second delivery failed (PermissionError)" in str(failure.value)
+    assert not caplog.records
+    app.close()

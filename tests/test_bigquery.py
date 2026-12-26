@@ -17,7 +17,7 @@ def test_bigquery_json_and_row_errors():
         emitter = mtel.Emitter("comments", sink=sink)
         with mtel.scope(user_id="U7"):
             emitter.event("comment.posted", data=["中文", None, True, 42])
-        assert sink.flush()
+        sink.flush()
         table, rows = client.insert_rows_json.call_args.args
         assert table == "demo-project.data.events"
         assert rows[0]["name"] == "comment.posted"
@@ -25,8 +25,8 @@ def test_bigquery_json_and_row_errors():
         assert json.loads(rows[0]["body"]) == {"data": ["中文", None, True, 42]}
         assert json.loads(rows[0]["source"])["service"] == "comments"
         emitter.event("rejected")
-        assert not sink.flush()
-        assert sink.dropped == 1
+        with pytest.raises(OSError, match="unconfirmed"):
+            sink.flush()
 
 
 def test_emulator():
@@ -46,7 +46,7 @@ def test_emulator():
         with BigQuerySink(db, "mtel-local.telemetry.events") as sink:
             with mtel.scope(request_id=key):
                 mtel.Emitter("python", sink=sink).event("comment.posted", data=["中文", True, 42])
-            assert sink.flush()
+            sink.flush()
         sql = f"""
             SELECT time, name, JSON_VALUE(source, '$.service'), JSON_QUERY(body, '$.data')
             FROM telemetry.events WHERE JSON_VALUE(context, '$.request_id') = '{key}'

@@ -1,12 +1,11 @@
 import atexit
 import json
-import logging
 import re
-from collections import deque
+from collections import Counter, deque
 from contextlib import AbstractContextManager, suppress
 from threading import Condition, Thread
 
-from ._core import Event, _delivering
+from ._core import Event, _Attempt, _delivering
 
 _BATCH_SIZE = 256
 _BUFFER_BYTES = 8 * 1024 * 1024
@@ -34,18 +33,11 @@ class BatchSink(AbstractContextManager):
         self._submitted = 0
         self._finished = 0
         self._flush_to = 0
-        self._dropped = 0
-        self._overflow = 0
-        self._reported = 0
+        self._failures: Counter[str] = Counter()
         self._closed = False
         self._worker = Thread(target=self._run, name=type(self).__name__, daemon=True)
         self._worker.start()
-        atexit.register(self.close)
-
-    @property
-    def dropped(self) -> int:
-        with self._condition:
-            return self._dropped
+        atexit.register(self._stop)
 
     def _accepts(self, row: str) -> bool:
         return True
@@ -61,18 +53,19 @@ class BatchSink(AbstractContextManager):
                 "context": event["context"],
             }
             row = json.dumps(canonical, default=str, allow_nan=False, separators=(",", ":"))
-        if row is not None and not self._accepts(row):
+        if row is not None and (len(row) + 1 > _BUFFER_BYTES or not self._accepts(row)):
             row = None
         with self._condition:
-            if row is None or self._closed:
-                self._dropped += 1
+            if self._closed:
+                return
+            if row is None:
+                self._failures["invalid or oversized"] += 1
                 return
             if (
                 len(self._pending) == self._pending.maxlen
                 or self._buffered + len(row) + 1 > _BUFFER_BYTES
             ):
-                self._overflow += 1
-                self._dropped += 1
+                self._failures["dropped because the queue was full"] += 1
                 return
             self._pending.append(row)
             self._buffered += len(row) + 1
@@ -85,11 +78,10 @@ class BatchSink(AbstractContextManager):
 
     def _run(self) -> None:
         _delivering.set(True)
-        failure = None
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._pending or self._closed)
-                if not self._pending and not self._overflow:
+                if not self._pending:
                     return
                 self._condition.wait_for(
                     lambda: (
@@ -102,58 +94,46 @@ class BatchSink(AbstractContextManager):
                 count = min(self._batch_size, len(self._pending))
                 rows = [self._pending.popleft() for _ in range(count)]
                 self._buffered -= sum(len(row) + 1 for row in rows)
-                overflow = self._overflow
-                self._overflow = 0
-            if overflow:
-                with suppress(Exception):
-                    logging.getLogger(__name__).warning(
-                        "%s buffer full (dropped=%d)", type(self).__name__, overflow
-                    )
-            if not rows:
-                return
-            try:
+            with _Attempt() as attempt:
                 self._write(rows)
-                failure = None
-                failed = 0
-            except Exception as exc:
-                failed = count
-                if type(exc) is not failure:
-                    failure = type(exc)
-                    with suppress(Exception):
-                        logging.getLogger(__name__).exception(
-                            "%s failed to write %d events (%s)",
-                            type(self).__name__,
-                            count,
-                            failure.__name__,
-                            exc_info=False,
-                        )
             del rows
             with self._condition:
-                self._dropped += failed
+                if attempt.error is not None:
+                    self._failures[f"unconfirmed ({attempt.error.__name__})"] += count
                 self._finished += count
                 self._condition.notify_all()
 
-    def flush(self, timeout_millis: int = 30000) -> bool:
+    def flush(self, timeout_millis: int = 30000) -> None:
         with self._condition:
             target = self._flush_to = self._submitted
-            reported = self._reported
             self._condition.notify_all()
             if not self._condition.wait_for(
                 lambda: self._finished >= target, timeout=timeout_millis / 1000
             ):
-                return False
-            self._reported = self._dropped
-            return reported == self._dropped
+                raise TimeoutError(f"Timed out waiting for {type(self).__name__} to flush")
+            self._report()
 
-    def close(self) -> bool:
+    def _stop(self) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
         self._worker.join()
-        atexit.unregister(self.close)
+
+    def close(self) -> None:
+        self._stop()
+        atexit.unregister(self._stop)
         with self._condition:
-            return self._dropped == self._reported
+            self._report()
+
+    def _report(self) -> None:
+        if self._failures:
+            details = ", ".join(f"{count} {reason}" for reason, count in self._failures.items())
+            self._failures.clear()
+            raise OSError(f"{type(self).__name__}: {details}")
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        if not self._closed and not self.close() and exc_type is None:
-            raise OSError(f"{type(self).__name__} could not deliver all events")
+        if exc_type is None:
+            self.close()
+        else:
+            with suppress(OSError):
+                self.close()

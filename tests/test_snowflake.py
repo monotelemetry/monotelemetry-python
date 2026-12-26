@@ -94,8 +94,7 @@ def test_snowflake_events(warehouse):
         mtel.init("notifications", sink=sink)
         with mtel.scope(comment_id="C9"):
             mtel.event("notification.sent", recipient_id="U2")
-        assert sink.flush()
-    assert sink.dropped == 0
+        sink.flush()
     assert not connection.is_closed()
     [query] = queries
     sql = " ".join(query["sqlText"].split())
@@ -120,8 +119,8 @@ def test_snowflake_refused_and_unconfirmed_writes(warehouse, caplog):
     for table in tables:
         with SnowflakeSink(connection, table) as sink:
             mtel.Emitter("notifications", sink=sink).event("notification.sent", recipient_id="U2")
-            assert not sink.flush()
-        assert sink.dropped == 1
+            with pytest.raises(OSError, match="unconfirmed"):
+                sink.flush()
         assert not connection.is_closed()
     assert [q["bindings"]["1"]["value"] for q in queries] == tables
     for secret in ("test-password", "test-session", "test-master"):

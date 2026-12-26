@@ -44,8 +44,7 @@ def test_clickhouse_events(client):
         mtel.init("notifications", version="2.4.1", process_id=7, node={"primary": True}, sink=sink)
         with mtel.scope(**comment["context"]):
             mtel.event("notification.sent", recipient_id="U2")
-        assert sink.flush()
-    assert sink.dropped == 0
+        sink.flush()
     time_ns, fields, payload, mentions = client.query("""
         SELECT toUnixTimestamp64Nano(time), context, toJSONString(body), body.mentions.:Int64
         FROM events
@@ -71,8 +70,27 @@ def test_clickhouse_missing_table(client):
     with ClickHouseSink(client, f"default.{table}") as sink:
         mtel.init("comments", sink=sink)
         mtel.event("comment.posted", mentions=2)
-        assert not sink.flush()
-    assert sink.dropped == 1
+        with pytest.raises(OSError, match="unconfirmed"):
+            sink.flush()
     assert (
         client.command("EXISTS TABLE default.{table:Identifier}", parameters={"table": table}) == 0
     )
+
+
+def test_delivery_report_includes_rejection_and_write_timeout_once(caplog):
+    class Unavailable:
+        def raw_insert(self, *args, **kwargs):
+            raise TimeoutError("private address")
+
+    with ClickHouseSink(Unavailable()) as sink:
+        app = mtel.Emitter("comments", sink=sink)
+        app.event("comment.invalid", value=float("nan"))
+        app.event("comment.posted")
+        with pytest.raises(OSError) as failure:
+            app.flush()
+        message = str(failure.value)
+        assert "1 invalid or oversized" in message
+        assert "1 unconfirmed (TimeoutError)" in message
+        assert "private address" not in message
+        assert not caplog.records
+        app.flush()

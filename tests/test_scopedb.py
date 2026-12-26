@@ -46,9 +46,8 @@ def test_scopedb_ingest():
             with mtel.scope(comment_id="C9", user_id="U7"):
                 mtel.event("comment.posted", mentions=2, details=details)
             details["ids"].clear()
-            assert sink.flush()
+            sink.flush()
             mtel.event("comment.saved")
-        assert sink.dropped == 0
         with ScopeDBSink(client) as other:
             mtel.Emitter("notifications", sink=other).event("notification.sent", recipient_id="U2")
     custom = "/v1/catalog/databases/analytics/schemas/app/tables/events/ingest"
@@ -86,13 +85,13 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog)
     with scopedb(ingest) as client, ScopeDBSink(client, "missing") as sink:
         mtel.init("comments", sink=sink)
         mtel.event("refused")
-        assert not sink.flush()
-        assert sink.dropped == 1
+        with pytest.raises(OSError, match="unconfirmed"):
+            sink.flush()
         mtel.event("unconfirmed")
-        assert not sink.close()
-        assert not sink.close()
+        with pytest.raises(OSError, match="1 unconfirmed"):
+            sink.close()
+        sink.close()
         mtel.event("closed")
-        assert sink.dropped == 3
     path = "/v1/catalog/databases/scopedb/schemas/public/tables/missing/ingest"
     assert requests == [("POST", path), ("POST", path)]
     assert "test-only" not in caplog.text
@@ -116,15 +115,16 @@ def test_scopedb_slow_server_and_bounded_queue(capacity, caplog):
         mtel.event("queued", index=0)
         try:
             assert started.wait(3)
-            assert not sink.flush(timeout_millis=1)
+            with pytest.raises(TimeoutError, match="ScopeDBSink"):
+                sink.flush(timeout_millis=1)
             for index in range(1, capacity + 2):
                 mtel.event("queued", index=index)
-            assert sink.dropped == 1
         finally:
             release.set()
-        assert not sink.flush()
-        assert "ScopeDBSink buffer full (dropped=1)" in caplog.text
+        with pytest.raises(OSError, match="1 dropped because the queue was full"):
+            sink.flush()
+        assert "ScopeDBSink" not in caplog.text
         assert received == list(range(capacity + 1))
         mtel.event("recovered", index=capacity + 2)
-        assert sink.flush()
+        sink.flush()
         assert received[-1] == capacity + 2
