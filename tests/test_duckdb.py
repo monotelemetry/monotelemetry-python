@@ -1,5 +1,6 @@
 import json
 import logging
+from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,8 +33,7 @@ def test_active_trace_survives_database_delivery():
     span = NonRecordingSpan(SpanContext(42, 7, False, TraceFlags(1)))
     with duckdb.connect() as db:
         db.execute(SCHEMA)
-        with DuckDBSink(db) as sink:
-            mtel.init("comments", sink=mtel.TraceIdSink(sink))
+        with mtel.init("comments", sink=mtel.TraceIdSink(DuckDBSink(db))):
             with use_span(span):
                 mtel.event("comment.posted")
                 with mtel.scope(trace_id="own"):
@@ -52,9 +52,8 @@ def test_duckdb_field_queries():
         path = Path(directory) / "comments.duckdb"
         with duckdb.connect(path, config={"storage_compatibility_version": "v1.5.0"}) as db:
             db.execute(SCHEMA)
-            with DuckDBSink(db) as sink:
+            with closing(DuckDBSink(db)) as sink:
                 sink(COMMENT)
-                sink.flush()
         with duckdb.connect(path, read_only=True) as db:
             assert db.execute("""
                 SELECT epoch_ns(time), body, source, context FROM events
@@ -84,7 +83,7 @@ def test_duckdb_json_in_caller_transaction():
             )
         """)
         db.begin()
-        with DuckDBSink(db, "temp.main.select") as sink:
+        with closing(DuckDBSink(db, "temp.main.select")) as sink:
             sink(COMMENT)
         [row] = db.execute('SELECT epoch_us(time), body, source, context FROM "select"').fetchall()
         assert row[0] == 1_778_750_048_123_456
@@ -99,21 +98,21 @@ def test_duckdb_json_in_caller_transaction():
 
 def test_duckdb_recovers_after_failed_batches(caplog):
     with duckdb.connect() as db:
-        with DuckDBSink(db) as sink:
+        sink = DuckDBSink(db)
+        with mtel.init("notifications", version="2.4.0", sink=sink) as app:
             sink(COMMENT)
             with pytest.raises(
                 OSError, match="DuckDBSink.*1 unconfirmed.*CatalogException"
             ) as error:
-                sink.flush()
+                app.flush()
             assert COMMENT["name"] not in str(error.value)
             db.execute(SCHEMA)
             db.execute("CREATE UNIQUE INDEX event_names ON events (name)")
             sink(COMMENT)
             sink(COMMENT)
             with pytest.raises(OSError, match="2 unconfirmed.*ConstraintException"):
-                sink.flush()
+                app.flush()
             assert "DuckDBSink" not in caplog.text
-            mtel.init("notifications", version="2.4.0", sink=sink)
             with mtel.scope(comment_id="C9"):
                 mtel.event("notification.sent", recipient_id="U2")
         assert db.execute("""
@@ -151,10 +150,16 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
 
 def test_unreported_failures_do_not_hide_application_errors():
     with duckdb.connect() as db:
-        with pytest.raises(OSError, match="DuckDBSink"), DuckDBSink(db) as sink:
-            sink(COMMENT)
-        with pytest.raises(ValueError, match="application"), DuckDBSink(db) as sink:
-            sink(COMMENT)
+        with (
+            pytest.raises(OSError, match="DuckDBSink"),
+            mtel.Emitter("comments", sink=DuckDBSink(db)) as app,
+        ):
+            app.event("comment.posted")
+        with (
+            pytest.raises(ValueError, match="application"),
+            mtel.Emitter("comments", sink=DuckDBSink(db)) as app,
+        ):
+            app.event("comment.posted")
             raise ValueError("application")
 
 
@@ -167,9 +172,21 @@ def test_invalid_events_report_a_reason_without_body_data(caplog, monkeypatch):
         monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
         app.event("comment.posted", value=float("nan"), text="private data")
         with pytest.raises(OSError, match="DuckDBSink.*1 invalid or oversized") as error:
-            sink.flush()
+            app.flush()
         assert "private data" not in str(error.value)
         assert not caplog.records
         app.event("comment.posted", value=1)
         app.close()
         assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
+
+
+def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks():
+    def reject(event):
+        raise LookupError("filter failed")
+
+    with duckdb.connect() as db:
+        db.execute(SCHEMA)
+        outputs = mtel.MultiSink(mtel.FilterSink(DuckDBSink(db), reject), DuckDBSink(db))
+        with pytest.raises(OSError, match="LookupError"), mtel.init("files", sink=outputs):
+            mtel.event("file.uploaded")
+        assert db.execute("SELECT name FROM events").fetchall() == [("file.uploaded",)]

@@ -1,7 +1,8 @@
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from importlib.util import find_spec
+from typing import cast
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context, get_value
@@ -259,4 +260,5 @@ class OpenTelemetrySink:
         logger = self._provider.get_logger(
             scope.name, scope.version, scope.schema_url, scope.attributes
         )
-        logger.emit(entry)
+        emit = cast(Callable[[ReadWriteLogRecord], None], logger.emit)
+        emit(entry)

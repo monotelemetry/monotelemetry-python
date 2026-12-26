@@ -40,16 +40,19 @@ def test_scopedb_ingest():
 
     catalog = json.loads(files(mtel).joinpath("schemas/scopedb/catalog.json").read_bytes())
     with scopedb(ingest) as client:
-        with ScopeDBSink(client, f"analytics.app.{catalog['name']}") as sink:
-            mtel.init("comments", version="2.4.1", sink=sink)
+        with mtel.init(
+            "comments",
+            version="2.4.1",
+            sink=ScopeDBSink(client, f"analytics.app.{catalog['name']}"),
+        ) as app:
             details = {"ids": [1, 2**64 - 1, -(2**63)], "values": [True, None, "雪", 0.25]}
             with mtel.scope(comment_id="C9", user_id="U7"):
                 mtel.event("comment.posted", mentions=2, details=details)
             details["ids"].clear()
-            sink.flush()
+            app.flush()
             mtel.event("comment.saved")
-        with ScopeDBSink(client) as other:
-            mtel.Emitter("notifications", sink=other).event("notification.sent", recipient_id="U2")
+        with mtel.Emitter("notifications", sink=ScopeDBSink(client)) as other:
+            other.event("notification.sent", recipient_id="U2")
     custom = "/v1/catalog/databases/analytics/schemas/app/tables/events/ingest"
     default = "/v1/catalog/databases/scopedb/schemas/public/tables/events/ingest"
     assert requests == [("POST", custom), ("POST", custom), ("POST", default)]
@@ -82,15 +85,15 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog)
             return httpx.Response(404, json={"error": error})
         return httpx.Response(200, json={"num_rows_inserted": 0})
 
-    with scopedb(ingest) as client, ScopeDBSink(client, "missing") as sink:
-        mtel.init("comments", sink=sink)
+    with scopedb(ingest) as client:
+        app = mtel.init("comments", sink=ScopeDBSink(client, "missing"))
         mtel.event("refused")
         with pytest.raises(OSError, match="unconfirmed"):
-            sink.flush()
+            app.flush()
         mtel.event("unconfirmed")
         with pytest.raises(OSError, match="1 unconfirmed"):
-            sink.close()
-        sink.close()
+            app.close()
+        app.close()
         mtel.event("closed")
     path = "/v1/catalog/databases/scopedb/schemas/public/tables/missing/ingest"
     assert requests == [("POST", path), ("POST", path)]
@@ -110,21 +113,22 @@ def test_scopedb_slow_server_and_bounded_queue(capacity, caplog):
         received.extend(json.loads(line)["body"]["index"] for line in lines)
         return httpx.Response(200, json={"num_rows_inserted": len(lines)})
 
-    with scopedb(ingest) as client, ScopeDBSink(client, max_queue_size=capacity) as sink:
-        mtel.init("comments", sink=sink)
-        mtel.event("queued", index=0)
-        try:
-            assert started.wait(3)
-            with pytest.raises(TimeoutError, match="ScopeDBSink"):
-                sink.flush(timeout_millis=1)
-            for index in range(1, capacity + 2):
-                mtel.event("queued", index=index)
-        finally:
-            release.set()
-        with pytest.raises(OSError, match="1 dropped because the queue was full"):
-            sink.flush()
-        assert "ScopeDBSink" not in caplog.text
-        assert received == list(range(capacity + 1))
-        mtel.event("recovered", index=capacity + 2)
-        sink.flush()
-        assert received[-1] == capacity + 2
+    with scopedb(ingest) as client:
+        sink = ScopeDBSink(client, max_queue_size=capacity)
+        with mtel.init("comments", sink=sink) as app:
+            mtel.event("queued", index=0)
+            try:
+                assert started.wait(3)
+                with pytest.raises(TimeoutError, match="ScopeDBSink"):
+                    sink.flush(timeout_millis=1)
+                for index in range(1, capacity + 2):
+                    mtel.event("queued", index=index)
+            finally:
+                release.set()
+            with pytest.raises(OSError, match="1 dropped because the queue was full"):
+                app.flush()
+            assert "ScopeDBSink" not in caplog.text
+            assert received == list(range(capacity + 1))
+            mtel.event("recovered", index=capacity + 2)
+            app.flush()
+            assert received[-1] == capacity + 2

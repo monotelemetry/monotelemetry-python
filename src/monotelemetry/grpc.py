@@ -17,34 +17,42 @@ class _Server:
         response = "stream" if handler.response_streaming else "unary"
         kind = f"{request}_{response}"
         call = getattr(handler, kind)
+        factory = getattr(grpc, f"{kind}_rpc_method_handler")
+        codecs = handler.request_deserializer, handler.response_serializer
         if inspect.isasyncgenfunction(call):
 
             @wraps(call)
-            async def wrapped(*args, **kwargs):
+            async def async_stream(*args, **kwargs):
                 with _bind(*scope):
                     async for item in call(*args, **kwargs):
                         yield item
-        elif inspect.iscoroutinefunction(call):
+
+            return factory(async_stream, *codecs)
+
+        if inspect.iscoroutinefunction(call):
 
             @wraps(call)
-            async def wrapped(*args, **kwargs):
+            async def async_unary(*args, **kwargs):
                 with _bind(*scope):
                     return await call(*args, **kwargs)
-        elif handler.response_streaming:
+
+            return factory(async_unary, *codecs)
+
+        if handler.response_streaming:
 
             @wraps(call)
-            def wrapped(*args, **kwargs):
+            def stream(*args, **kwargs):
                 with _bind(*scope):
                     yield from call(*args, **kwargs)
-        else:
 
-            @wraps(call)
-            def wrapped(*args, **kwargs):
-                with _bind(*scope):
-                    return call(*args, **kwargs)
+            return factory(stream, *codecs)
 
-        factory = getattr(grpc, f"{kind}_rpc_method_handler")
-        return factory(wrapped, handler.request_deserializer, handler.response_serializer)
+        @wraps(call)
+        def unary(*args, **kwargs):
+            with _bind(*scope):
+                return call(*args, **kwargs)
+
+        return factory(unary, *codecs)
 
 
 class ServerInterceptor(_Server, grpc.ServerInterceptor):

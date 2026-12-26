@@ -127,7 +127,7 @@ class Propagation:
                     properties.pop(key, None)
         return _Bindings(fields, properties)
 
-    def _incoming(self, headers: Iterable[tuple[str, str]]):
+    def _incoming(self, headers: Iterable[tuple[str, str | bytes]]):
         baggage, parents, states = [], [], []
         for key, value in headers:
             if not isinstance(value, str):

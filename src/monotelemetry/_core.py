@@ -5,7 +5,7 @@ import sys
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -211,7 +211,7 @@ class FilterSink(_Wrapper):
             sink(event)
 
 
-class Emitter:
+class Emitter(AbstractContextManager):
     def __init__(self, /, service: str, *, sink: Sink = _stdout, **source: Any):
         self._source = {"service": service, **deepcopy(source)}
         self._sink = sink
@@ -244,6 +244,13 @@ class Emitter:
 
     def close(self) -> None:
         self._drain(close=True)
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            with suppress(OSError):
+                self.close()
 
 
 _local = ContextVar[Emitter]("monotelemetry.emitter")

@@ -1,11 +1,11 @@
 from typing import Any
 
 try:
-    from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, get_value
+    from opentelemetry import context
     from opentelemetry.trace import get_current_span
 except ImportError:
     get_current_span = None
-    get_value = None
+    context = None
 
 
 class _Source(dict[str, Any]):
@@ -22,7 +22,7 @@ def _current_span():
 
 
 def instrumentation_suppressed() -> bool:
-    return get_value is not None and bool(get_value(_SUPPRESS_INSTRUMENTATION_KEY))
+    return context is not None and bool(context.get_value(context._SUPPRESS_INSTRUMENTATION_KEY))
 
 
 def attach_span(origin: _Source, fields: dict[str, str], span) -> None:

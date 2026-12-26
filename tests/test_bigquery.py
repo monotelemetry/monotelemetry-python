@@ -13,11 +13,10 @@ def test_bigquery_json_and_row_errors():
     client.insert_rows_json.side_effect = [[], [{"index": 0, "errors": [{"reason": "invalid"}]}]]
     with pytest.raises(ValueError):
         BigQuerySink(client, "events")
-    with BigQuerySink(client, "demo-project.data.events") as sink:
-        emitter = mtel.Emitter("comments", sink=sink)
+    with mtel.Emitter("comments", sink=BigQuerySink(client, "demo-project.data.events")) as emitter:
         with mtel.scope(user_id="U7"):
             emitter.event("comment.posted", data=["中文", None, True, 42])
-        sink.flush()
+        emitter.flush()
         table, rows = client.insert_rows_json.call_args.args
         assert table == "demo-project.data.events"
         assert rows[0]["name"] == "comment.posted"
@@ -26,7 +25,7 @@ def test_bigquery_json_and_row_errors():
         assert json.loads(rows[0]["source"])["service"] == "comments"
         emitter.event("rejected")
         with pytest.raises(OSError, match="unconfirmed"):
-            sink.flush()
+            emitter.flush()
 
 
 def test_emulator():
@@ -43,14 +42,15 @@ def test_emulator():
         credentials=AnonymousCredentials(),
         client_options={"api_endpoint": endpoint},
     ) as db:
-        with BigQuerySink(db, "mtel-local.telemetry.events") as sink:
-            with mtel.scope(request_id=key):
-                mtel.Emitter("python", sink=sink).event("comment.posted", data=["中文", True, 42])
-            sink.flush()
+        with (
+            mtel.Emitter("python", sink=BigQuerySink(db, "mtel-local.telemetry.events")) as emitter,
+            mtel.scope(request_id=key),
+        ):
+            emitter.event("comment.posted", data=["中文", True, 42])
         sql = f"""
             SELECT time, name, JSON_VALUE(source, '$.service'), JSON_QUERY(body, '$.data')
             FROM telemetry.events WHERE JSON_VALUE(context, '$.request_id') = '{key}'
         """
-        (row,) = db.query(sql, retry=None, timeout=5).result(timeout=5)
+        (row,) = db.query(sql, timeout=5).result(timeout=5)
         assert row[0].timestamp() > 0
         assert row[1:] == ("comment.posted", "python", ["中文", True, 42])

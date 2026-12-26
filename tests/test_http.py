@@ -10,7 +10,7 @@ from copy import deepcopy
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
-from inspect import signature
+from unittest.mock import Mock
 from uuid import UUID
 
 import httpx
@@ -22,7 +22,6 @@ from fastapi.responses import Response as HTTPResponse
 from flask import Flask, Response
 from flask import request as flask_request
 from loguru import logger as loguru
-from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
@@ -47,9 +46,11 @@ from monotelemetry.http import ASGI, WSGI, httpx_hooks, mount_requests
 from monotelemetry.opentelemetry import OpenTelemetrySink, SpanEventProcessor
 
 if find_spec("opentelemetry.logs") is not None:
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
     from opentelemetry.sdk.logs import LoggerProvider, LogRecordProcessor
     from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 else:
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
     from opentelemetry.sdk._logs import LoggerProvider, LogRecordProcessor
     from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
@@ -331,7 +332,9 @@ def test_otlp_correlates_only_with_an_active_valid_span():
             mtel.event("comment.posted")
         with use_span(NonRecordingSpan(invalid)):
             mtel.event("comment.hidden")
-        with use_span(NonRecordingSpan(None)):
+        missing = Mock(spec=NonRecordingSpan)
+        missing.get_span_context.return_value = None
+        with use_span(missing):
             mtel.event("comment.deleted")
         mtel.event("comment.restored")
 
@@ -957,13 +960,11 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
     )
     provider = TracerProvider(resource=resource, span_limits=SpanLimits(max_events=1, max_links=1))
     provider.add_span_processor(SpanEventProcessor())
-    options = (
-        {"attributes": {"instrumented": True}}
-        if "attributes" in signature(provider.get_tracer).parameters
-        else {}
-    )
     tracer = provider.get_tracer(
-        "comments.storage", "2.0", schema_url="https://schemas.test/trace", **options
+        "comments.storage",
+        "2.0",
+        schema_url="https://schemas.test/trace",
+        attributes={"instrumented": True},
     )
     parent = SpanContext(321, 71, True, TraceFlags(3), TraceState([("vendor", "ok")]))
     linked = SpanContext(12, 33, True, TraceFlags(3), TraceState([("upstream", "one")]))
@@ -1004,8 +1005,7 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
             assert stream.scope.name == "comments.storage"
             assert stream.scope.version == "2.0"
             assert stream.schema_url == "https://schemas.test/trace"
-            if options:
-                assert stream.scope.attributes[0].value.bool_value
+            assert stream.scope.attributes[0].value.bool_value
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
         assert len(attrs) == len(record.attributes)
@@ -1168,17 +1168,20 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
     logger.addHandler(handler)
 
     class Processor(LogRecordProcessor):
-        def on_emit(self, entry):
-            assert entry.resource.attributes == {
+        def on_emit(self, log_record):
+            assert log_record.resource is not None
+            assert log_record.resource.attributes == {
                 "service.name": "api",
                 "deployment.environment.name": "staging",
             }
-            assert entry.log_record.attributes["source.service"] == "comments"
-            assert entry.log_record.attributes["source.env"] == "prod"
-            deliveries.append(entry.log_record.event_name)
+            record = log_record.log_record
+            assert record.attributes is not None
+            assert record.attributes["source.service"] == "comments"
+            assert record.attributes["source.env"] == "prod"
+            deliveries.append(record.event_name)
             logger.warning("exporting")
 
-        def shutdown(self, timeout_millis=30000):
+        def shutdown(self, timeout_millis=30000.0, **_kwargs):
             deliveries.append("closed")
 
         def force_flush(self, timeout_millis=30000):

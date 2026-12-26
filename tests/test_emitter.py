@@ -142,14 +142,17 @@ def test_adapters_keep_emitter_when_span_ends_outside_scope():
     assert events[1]["body"]["trace_flags"] == events[3]["body"]["trace_flags"] == expected
 
 
+@pytest.mark.parametrize("value", [42, True, None, [], {"id": 7}])
+def test_rejects_non_string_context(value):
+    with pytest.raises(TypeError), mtel.scope(user_id=value):
+        pytest.fail("invalid context")
+
+
 def test_init_once_and_string_context():
     records = []
     mtel.init("comments", sink=records.append)
     with pytest.raises(RuntimeError):
         mtel.init("other")
-    for value in (42, True, None, [], {"id": 7}):
-        with pytest.raises(TypeError), mtel.scope(user_id=value):
-            pytest.fail("invalid context")
     with mtel.scope(user_id="42"):
         mtel.event("posted", count=2)
     assert records[0]["source"]["service"] == "comments"

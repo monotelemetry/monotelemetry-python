@@ -1,4 +1,4 @@
-from psycopg import Connection
+from psycopg import Connection, sql
 
 from ._database import BatchSink, json_array, validate_table
 
@@ -10,13 +10,12 @@ class PostgresSink(BatchSink):
         parts = validate_table(table, max_parts=2).split(".")
         if any(len(part) > 63 for part in parts):
             raise ValueError("PostgreSQL identifier too long")
-        target = ".".join(f'"{part}"' for part in parts)
         self._connection = connection
-        self._insert = f"""
-            INSERT INTO {target} (time, name, body, source, context)
+        self._insert = sql.SQL("""
+            INSERT INTO {} (time, name, body, source, context)
             SELECT * FROM jsonb_to_recordset(%s::jsonb) AS e(
                 time timestamptz, name text, body jsonb, source jsonb, context jsonb)
-        """
+        """).format(sql.Identifier(*parts))
         super().__init__(max_queue_size=max_queue_size)
 
     def _accepts(self, row: str) -> bool:

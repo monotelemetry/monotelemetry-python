@@ -46,7 +46,8 @@ def test_sync_grpc_scope():
             client = grpc.intercept_channel(channel, ClientInterceptor(policy))
             send = client.unary_unary("/Comments/Notify")
             with mtel.scope(user_id="U7", post_id="P42", project_id="C9"):
-                assert send(b"U2", metadata=(("baggage", "user_id=U9"),), timeout=5) == b"U2"
+                metadata = (("opaque-bin", b"\xff"), ("baggage", "user_id=U9"))
+                assert send(b"U2", metadata=metadata, timeout=5) == b"U2"
             with mtel.scope(user_id="U1"):
                 assert client.stream_unary("/Comments/Batch")(iter([b"U2"]), timeout=5) == b"U2"
                 assert list(client.unary_stream("/Comments/Watch")(b"U2", timeout=5)) == [b"U2"]
@@ -108,8 +109,8 @@ def test_async_grpc_stream():
                         await channel.stream_unary("/Comments/Batch")(iter([b"U5"]), timeout=5)
                         == b"U5"
                     )
-                    watch = channel.unary_stream("/Comments/Watch")(b"U5", timeout=5)
-                    assert [value async for value in watch] == [b"U5"]
+                    stream = channel.unary_stream("/Comments/Watch")(b"U5", timeout=5)
+                    assert [value async for value in stream] == [b"U5"]
 
                 async def submit(comment):
                     with mtel.scope(comment_id=comment):
@@ -130,7 +131,7 @@ def test_async_grpc_stream():
 def test_interceptor_scopes_dispatch_and_delayed_handlers_separately():
     server = ServerInterceptor()
 
-    class Details:
+    class Details(grpc.HandlerCallDetails):
         invocation_metadata = (("baggage", "user_id=U7"),)
 
     def dispatch(_):
@@ -139,5 +140,6 @@ def test_interceptor_scopes_dispatch_and_delayed_handlers_separately():
 
     handler = server.intercept_service(dispatch, Details())
     assert mtel.context() == {}
+    assert handler is not None
     assert handler.unary_unary(None, None) == {"user_id": "U7"}
     assert mtel.context() == {}

@@ -2,7 +2,7 @@ import atexit
 import json
 import re
 from collections import Counter, deque
-from contextlib import AbstractContextManager, suppress
+from contextlib import suppress
 from threading import Condition, Thread
 
 from ._core import Event, _Attempt, _delivering
@@ -22,7 +22,7 @@ def json_array(rows: list[str]) -> str:
     return "[" + ",".join(rows) + "]"
 
 
-class BatchSink(AbstractContextManager):
+class BatchSink:
     def __init__(self, *, max_queue_size: int):
         if max_queue_size < 1:
             raise ValueError("max_queue_size must be positive")
@@ -130,10 +130,3 @@ class BatchSink(AbstractContextManager):
             details = ", ".join(f"{count} {reason}" for reason, count in self._failures.items())
             self._failures.clear()
             raise OSError(f"{type(self).__name__}: {details}")
-
-    def __exit__(self, exc_type, exc, traceback) -> None:
-        if exc_type is None:
-            self.close()
-        else:
-            with suppress(OSError):
-                self.close()

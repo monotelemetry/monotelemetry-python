@@ -1,10 +1,12 @@
 import json
 import os
 from importlib.resources import files
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from clickhouse_connect import get_client
+from clickhouse_connect.driver.client import Client
 
 import monotelemetry as mtel
 from monotelemetry.clickhouse import ClickHouseSink
@@ -39,12 +41,13 @@ def test_clickhouse_events(client):
             "details": [True, None, {"text": "a'b\n雪", "at": "2026-05-14T09:14:08.120123456Z"}],
         },
     )
-    with ClickHouseSink(client) as sink:
+    sink = ClickHouseSink(client)
+    with mtel.init(
+        "notifications", version="2.4.1", process_id=7, node={"primary": True}, sink=sink
+    ):
         sink(comment)
-        mtel.init("notifications", version="2.4.1", process_id=7, node={"primary": True}, sink=sink)
         with mtel.scope(**comment["context"]):
             mtel.event("notification.sent", recipient_id="U2")
-        sink.flush()
     time_ns, fields, payload, mentions = client.query("""
         SELECT toUnixTimestamp64Nano(time), context, toJSONString(body), body.mentions.:Int64
         FROM events
@@ -67,23 +70,19 @@ def test_clickhouse_events(client):
 
 def test_clickhouse_missing_table(client):
     table = f"missing_{uuid4().hex}"
-    with ClickHouseSink(client, f"default.{table}") as sink:
-        mtel.init("comments", sink=sink)
+    with mtel.init("comments", sink=ClickHouseSink(client, f"default.{table}")) as app:
         mtel.event("comment.posted", mentions=2)
         with pytest.raises(OSError, match="unconfirmed"):
-            sink.flush()
+            app.flush()
     assert (
         client.command("EXISTS TABLE default.{table:Identifier}", parameters={"table": table}) == 0
     )
 
 
 def test_delivery_report_includes_rejection_and_write_timeout_once(caplog):
-    class Unavailable:
-        def raw_insert(self, *args, **kwargs):
-            raise TimeoutError("private address")
-
-    with ClickHouseSink(Unavailable()) as sink:
-        app = mtel.Emitter("comments", sink=sink)
+    client = Mock(spec=Client)
+    client.raw_insert.side_effect = TimeoutError("private address")
+    with mtel.Emitter("comments", sink=ClickHouseSink(client)) as app:
         app.event("comment.invalid", value=float("nan"))
         app.event("comment.posted")
         with pytest.raises(OSError) as failure:

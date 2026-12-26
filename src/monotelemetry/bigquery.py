@@ -1,9 +1,12 @@
 import json
 import re
 
+from google.api_core.retry import Retry
 from google.cloud.bigquery import Client
 
 from ._database import BatchSink
+
+_NO_RETRY = Retry(predicate=lambda _: False)
 
 
 class BigQuerySink(BatchSink):
@@ -38,6 +41,6 @@ class BigQuerySink(BatchSink):
         self._insert(batch)
 
     def _insert(self, batch: list[dict]) -> None:
-        errors = self._client.insert_rows_json(self._table, batch, retry=None, timeout=15)
+        errors = self._client.insert_rows_json(self._table, batch, retry=_NO_RETRY, timeout=15)
         if errors:
             raise RuntimeError(f"BigQuery reported {len(errors)} row errors")
