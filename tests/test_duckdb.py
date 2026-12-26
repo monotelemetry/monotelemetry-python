@@ -131,7 +131,7 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
     with duckdb.connect() as db:
         db.execute(SCHEMA)
         bad = DuckDBSink(db, "missing_table")
-        good = mtel.NameFilterSink(DuckDBSink(db), alternate)
+        good = mtel.FilterSink.by_name(DuckDBSink(db), alternate)
         app = mtel.init("worker", sink=mtel.MultiSink(bad, mtel.TraceIdSink(good)))
         for index in range(6):
             mtel.event("task.failed", index=index, error=TimeoutError("offline"))
@@ -180,7 +180,7 @@ def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks(capfd):
 
     with duckdb.connect() as db:
         db.execute(SCHEMA)
-        outputs = mtel.MultiSink(mtel.FilterSink(DuckDBSink(db), reject), DuckDBSink(db))
+        outputs = mtel.MultiSink(mtel.FilterSink.by_event(DuckDBSink(db), reject), DuckDBSink(db))
         with mtel.init("files", sink=outputs):
             mtel.event("file.uploaded")
         assert "LookupError" in capfd.readouterr().err
@@ -216,7 +216,9 @@ def test_shared_database_sink_stays_open_for_the_last_emitter(close_default_firs
         app = mtel.init("uploads", service_version="2.4.1", sink=sink)
         worker = mtel.Emitter(
             "indexer",
-            sink=mtel.MultiSink(mtel.TraceIdSink(sink), mtel.NameFilterSink(sink, lambda _: False)),
+            sink=mtel.MultiSink(
+                mtel.TraceIdSink(sink), mtel.FilterSink.by_name(sink, lambda _: False)
+            ),
         )
         first, last = (app, worker) if close_default_first else (worker, app)
         with mtel.scope(file_id="F42"):

@@ -3,12 +3,12 @@ from ._core import (
     Event,
     FilterSink,
     MultiSink,
-    NameFilterSink,
     context,
     event,
     init,
     scope,
 )
+from ._terminal import TerminalSink
 from .logging import LoggingHandler
 from .propagation import Propagation, TraceIdSink
 
@@ -18,8 +18,8 @@ __all__ = [
     "FilterSink",
     "LoggingHandler",
     "MultiSink",
-    "NameFilterSink",
     "Propagation",
+    "TerminalSink",
     "TraceIdSink",
     "context",
     "event",

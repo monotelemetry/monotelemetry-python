@@ -7,11 +7,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
-from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 from unittest.mock import Mock
-from uuid import UUID
 
 import httpx
 import requests
@@ -1057,22 +1055,6 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
             link = fields(body["links"].array_value.values[0])
             assert link["trace_flags"].int_value == 3
             assert link["trace_state"].string_value == "upstream=one"
-
-
-def test_json_lines_from_concurrent_publishers(capsys):
-    mtel.init("comments")
-
-    def publish(i):
-        with mtel.scope(comment_id=f"C{i}"):
-            mtel.event("comment.posted", author=UUID(int=i), weight=Decimal("0.125"))
-
-    with ThreadPoolExecutor(max_workers=8) as workers:
-        list(workers.map(publish, range(64)))
-    rows = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
-    assert len(rows) == 64
-    for row in rows:
-        idx = int(row["context"]["comment_id"][1:])
-        assert row["body"] == {"author": str(UUID(int=idx)), "weight": "0.125"}
 
 
 def test_otlp_environment_paths_and_headers(monkeypatch):

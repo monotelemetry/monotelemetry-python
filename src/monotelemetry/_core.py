@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import sys
@@ -32,20 +31,11 @@ class _Bindings(NamedTuple):
 
 _active: ContextVar[_Bindings] = ContextVar("monotelemetry.context")
 _delivering: ContextVar[bool] = ContextVar("monotelemetry.delivering", default=False)
-_stdout_lock = threading.Lock()
 _init_lock = threading.RLock()
 
 
 def _suppressed() -> bool:
     return bool(_delivering.get()) or instrumentation_suppressed()
-
-
-def _stdout(record: Event) -> None:
-    line = json.dumps(
-        record, default=str, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-    )
-    with _stdout_lock:
-        sys.stdout.write(line + "\n")
 
 
 Sink = Callable[[Event], None]
@@ -189,31 +179,48 @@ class _Wrapper:
             target(event)
 
 
-class NameFilterSink(_Wrapper):
-    def __init__(self, sink: Sink, accepts: Callable[[str], bool]):
+class FilterSink(_Wrapper):
+    @classmethod
+    def by_name(cls, sink: Sink, accepts: Callable[[str], bool]) -> "FilterSink":
+        return cls(sink, _by_name=accepts)
+
+    @classmethod
+    def by_event(cls, sink: Sink, accepts: Callable[[Event], bool]) -> "FilterSink":
+        return cls(sink, _by_event=accepts)
+
+    def __init__(
+        self,
+        sink: Sink,
+        *,
+        _by_name: Callable[[str], bool] | None = None,
+        _by_event: Callable[[Event], bool] | None = None,
+    ):
+        if (_by_name is None) == (_by_event is None):
+            raise TypeError("Use FilterSink.by_name or FilterSink.by_event")
         super().__init__(sink)
-        self._accepts = accepts
+        self._by_name = _by_name
+        self._by_event = _by_event
 
     def enabled(self, name: str) -> bool:
-        return self._accepts(name) and super().enabled(name)
+        return (self._by_name is None or self._by_name(name)) and super().enabled(name)
 
     def _select(self, name: str) -> Sink | None:
-        return _select(self._sink, name) if self._accepts(name) else None
-
-
-class FilterSink(_Wrapper):
-    def __init__(self, sink: Sink, accepts: Callable[[Event], bool]):
-        super().__init__(sink)
-        self._accepts = accepts
+        if self._by_name is not None:
+            return _select(self._sink, name) if self._by_name(name) else None
+        return super()._select(name)
 
     def _deliver(self, sink: Sink, event: Event) -> None:
-        if self._accepts(event):
+        if self._by_event is not None and self._by_event(event):
             sink(event)
 
 
 class Emitter(AbstractContextManager):
-    def __init__(self, /, service: str, *, sink: Sink = _stdout, **source: Any):
-        self._source = {"service": service, **deepcopy(source)}
+    def __init__(self, /, service: str | None = None, *, sink: Sink, **source: Any):
+        if not callable(sink):
+            raise TypeError("sink must be callable")
+        self._source = deepcopy(source)
+        if service is not None:
+            self._source["service"] = service
         self._sink = sink
         self._outputs = tuple(_outputs(sink))
         self._closed = False
@@ -263,7 +270,7 @@ def _current_emitter() -> Emitter | None:
     return _local.get(_default)
 
 
-def init(service: str, *, sink: Sink = _stdout, **source: Any) -> Emitter:
+def init(service: str, *, sink: Sink, **source: Any) -> Emitter:
     global _default
     with _init_lock:
         if _default is not None:

@@ -3,6 +3,7 @@ import logging
 import shutil
 import subprocess
 import sys
+from contextvars import copy_context
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,29 @@ def test_local_emitter_precedence_and_restoration(monkeypatch):
     for record in [*global_events, *local, audit[0]]:
         assert record["context"] == {"file_id": "F42"}
         assert record["source"]["code_location"].startswith("test_emitter.py:")
+
+
+def test_scope_inherits_on_entry_and_copy_context_keeps_submission_bindings():
+    events = []
+    uploader = mtel.Emitter("uploads", sink=events.append)
+    indexer = mtel.Emitter("indexer", sink=events.append)
+    with uploader.scope(project_id="P7"):
+        file = mtel.scope(file_id="F42")
+        job = indexer.scope(file_id="F42")
+        saved = copy_context()
+
+    with indexer.scope(project_id="P8"):
+        with file:
+            mtel.event("file.opened")
+        saved.run(mtel.event, "file.uploaded")
+    with uploader.scope(project_id="P9"), job:
+        mtel.event("file.indexed")
+
+    assert [(e["source"]["service"], e["context"]) for e in events] == [
+        ("indexer", {"project_id": "P8", "file_id": "F42"}),
+        ("uploads", {"project_id": "P7"}),
+        ("indexer", {"project_id": "P9", "file_id": "F42"}),
+    ]
 
 
 def test_concurrent_emitters_keep_task_context():
@@ -148,11 +172,29 @@ def test_rejects_non_string_context(value):
         pytest.fail("invalid context")
 
 
+def test_sink_required_before_installing_an_emitter(capsys):
+    for create in (mtel.init, mtel.Emitter):
+        with pytest.raises(TypeError, match="sink"):
+            create("comments")
+        with pytest.raises(TypeError, match="sink"):
+            create("comments", sink=None)
+
+    records = []
+    with mtel.Emitter(sink=records.append, node_id="N1") as local:
+        local.event("ready")
+    assert "service" not in records[0]["source"]
+    assert records[0]["source"]["node_id"] == "N1"
+    with mtel.init("comments", sink=records.append):
+        mtel.event("posted")
+    assert records[1]["source"]["service"] == "comments"
+    assert capsys.readouterr().out == ""
+
+
 def test_init_once_and_string_context():
     records = []
     mtel.init("comments", sink=records.append)
     with pytest.raises(RuntimeError):
-        mtel.init("other")
+        mtel.init("other", sink=records.append)
     with mtel.scope(user_id="42"):
         mtel.event("posted", count=2)
     assert records[0]["source"]["service"] == "comments"
@@ -165,14 +207,14 @@ def test_fanout_checks_names_before_building_and_filters_each_branch(monkeypatch
     monkeypatch.setattr(mtel._core, "time_ns", lambda: clock.append(1) or 1)
     plain, enriched, accepted = [], [], []
     sink = mtel.MultiSink(
-        mtel.NameFilterSink(plain.append, lambda name: name == "sent"),
+        mtel.FilterSink.by_name(plain.append, lambda name: name == "sent"),
         mtel.TraceIdSink(
-            mtel.NameFilterSink(
-                mtel.FilterSink(enriched.append, lambda event: event["body"]["ok"]),
+            mtel.FilterSink.by_name(
+                mtel.FilterSink.by_event(enriched.append, lambda event: event["body"]["ok"]),
                 lambda name: name == "sent",
             )
         ),
-        mtel.NameFilterSink(accepted.append, lambda name: name == "posted"),
+        mtel.FilterSink.by_name(accepted.append, lambda name: name == "posted"),
     )
     emitter = mtel.Emitter("app", sink=sink)
     with mtel.Propagation().receive(
@@ -211,7 +253,7 @@ def test_broken_filter_and_diagnostic_handler_preserve_other_outputs(monkeypatch
     captured = []
     mtel.init(
         "files",
-        sink=mtel.MultiSink(mtel.NameFilterSink(broken, broken), broken, captured.append),
+        sink=mtel.MultiSink(mtel.FilterSink.by_name(broken, broken), broken, captured.append),
     )
     mtel.event("file.uploaded")
     logger = logging.getLogger("worker")
@@ -249,7 +291,7 @@ def test_emitter_reports_callback_failures_once_and_keeps_draining(capfd, caplog
 
     app = mtel.Emitter(
         "worker",
-        sink=mtel.MultiSink(mtel.NameFilterSink(unavailable, enabled), captured.append),
+        sink=mtel.MultiSink(mtel.FilterSink.by_name(unavailable, enabled), captured.append),
     )
     for _ in range(5):
         app.event("failed")
@@ -275,10 +317,56 @@ def test_multiple_sinks_report_errors_directly_without_logging(capfd, caplog):
     def second(event):
         raise PermissionError()
 
-    app = mtel.Emitter("test", sink=mtel.MultiSink(first, mtel.FilterSink(second, lambda _: True)))
+    app = mtel.Emitter(
+        "test", sink=mtel.MultiSink(first, mtel.FilterSink.by_event(second, lambda _: True))
+    )
     app.event("comment.posted")
     message = capfd.readouterr().err
     assert "first delivery failed (ValueError)" in message
     assert "FilterSink delivery failed (PermissionError)" in message
     assert not caplog.records
     app.close()
+
+
+def test_terminal_distinguishes_domain_fields_and_log_levels(capsys):
+    sink = mtel.TerminalSink(color=False)
+    with mtel.Emitter("comments", sink=sink) as app, app.scope(post_id="P42"):
+        mtel.event("comment.posted", level="user", note="a\nb")
+        mtel.LoggingHandler().emit(
+            logging.makeLogRecord(
+                {
+                    "name": "worker",
+                    "msg": "delayed",
+                    "levelname": "WARNING",
+                    "levelno": 30,
+                }
+            )
+        )
+    captured = capsys.readouterr()
+    assert not captured.out
+    event, log = captured.err.splitlines()
+    assert ' EVENT comment.posted level="user" note="a\\nb"' in event
+    assert 'post_id="P42"' in event and "service=" not in event
+    assert ' WARN  log message="delayed"' in log and "levelname=" not in log
+
+
+def test_terminal_lines_from_concurrent_publishers(capsys):
+    from concurrent.futures import ThreadPoolExecutor
+    from decimal import Decimal
+    from uuid import UUID
+
+    sink = mtel.TerminalSink(show_source=True)
+    with mtel.Emitter("comments", sink=sink) as app:
+
+        def publish(i):
+            with app.scope(comment_id=f"C{i}"):
+                mtel.event("comment.posted", author=UUID(int=i), weight=Decimal("0.125"))
+
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            list(workers.map(publish, range(64)))
+    rows = capsys.readouterr().err.splitlines()
+    assert len(rows) == 64
+    for row in rows:
+        idx = int(row.split('comment_id="C')[1].rstrip('"'))
+        assert f'author="{UUID(int=idx)}" weight="0.125"' in row
+        assert 'service="comments"' in row
