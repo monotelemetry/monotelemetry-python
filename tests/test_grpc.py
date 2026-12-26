@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import grpc
 
@@ -142,4 +143,104 @@ def test_interceptor_scopes_dispatch_and_delayed_handlers_separately():
     assert mtel.context() == {}
     assert handler is not None
     assert handler.unary_unary(None, None) == {"user_id": "U7"}
+    assert mtel.context() == {}
+
+
+def test_sync_grpc_callbacks_keep_their_registration_scope():
+    records = []
+    started = Event()
+    finished = {key: Event() for key in ("cancel", "ok")}
+
+    def notify(request, context):
+        key = request.decode()
+
+        def done():
+            mtel.event("delivery.ended", key=key)
+            finished[key].set()
+
+        with emitter.scope(job_id=key):
+            assert context.add_callback(done)
+        if key == "cancel":
+            started.set()
+            assert finished[key].wait(5)
+        return request
+
+    with mtel.Emitter("server", sink=records.append) as emitter, ThreadPoolExecutor(2) as pool:
+        server = grpc.server(pool, interceptors=[ServerInterceptor()])
+        handlers = {"Notify": grpc.unary_unary_rpc_method_handler(notify)}
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("Jobs", handlers),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                client = grpc.intercept_channel(channel, ClientInterceptor())
+                send = client.unary_unary("/Jobs/Notify")
+                with mtel.scope(request_id="A"):
+                    call = send.future(b"cancel", timeout=10)
+                assert started.wait(5)
+                with mtel.scope(request_id="B"):
+                    assert send(b"ok", timeout=5) == b"ok"
+                assert finished["ok"].wait(5)
+                assert call.cancel()
+                assert finished["cancel"].wait(5)
+        finally:
+            server.stop(0).wait()
+
+    assert [row["context"] for row in records] == [
+        {"request_id": "B", "job_id": "ok"},
+        {"request_id": "A", "job_id": "cancel"},
+    ]
+    assert mtel.context() == {}
+
+
+def test_async_grpc_done_callbacks_keep_their_registration_scope():
+    records = []
+
+    async def run():
+        started = asyncio.Event()
+        finished = {key: asyncio.Event() for key in ("cancel", "ok")}
+
+        async def notify(request, context):
+            key = request.decode()
+
+            def done(call):
+                mtel.event("delivery.ended", same_call=call is context)
+                finished[key].set()
+
+            with emitter.scope(job_id=key):
+                context.add_done_callback(done)
+            if key == "cancel":
+                started.set()
+                await finished[key].wait()
+            return request
+
+        server = grpc.aio.server(interceptors=[AsyncServerInterceptor()])
+        handlers = {"Notify": grpc.unary_unary_rpc_method_handler(notify)}
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("Jobs", handlers),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(
+                f"127.0.0.1:{port}", interceptors=aio_client_interceptors()
+            ) as channel:
+                send = channel.unary_unary("/Jobs/Notify")
+                with mtel.scope(request_id="A"):
+                    call = send(b"cancel", timeout=10)
+                await asyncio.wait_for(started.wait(), 5)
+                with mtel.scope(request_id="B"):
+                    assert await send(b"ok", timeout=5) == b"ok"
+                await asyncio.wait_for(finished["ok"].wait(), 5)
+                assert call.cancel()
+                await asyncio.wait_for(finished["cancel"].wait(), 5)
+        finally:
+            await server.stop(0)
+
+    with mtel.Emitter("server", sink=records.append) as emitter:
+        asyncio.run(run())
+
+    assert [row["context"] for row in records] == [
+        {"request_id": "B", "job_id": "ok"},
+        {"request_id": "A", "job_id": "cancel"},
+    ]
+    assert all(row["body"]["same_call"] for row in records)
     assert mtel.context() == {}

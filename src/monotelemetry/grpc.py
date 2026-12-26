@@ -1,9 +1,31 @@
 import inspect
-from functools import wraps
+from contextvars import copy_context
+from functools import partial, wraps
 
 import grpc
 
 from .propagation import Propagation, _bind
+
+
+class _CallContext:
+    def __init__(self, context):
+        self._context = context
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+
+@grpc.ServicerContext.register
+class _SyncContext(_CallContext):
+    def add_callback(self, callback):
+        return self._context.add_callback(partial(copy_context().run, callback))
+
+
+@grpc.aio.ServicerContext.register
+class _AsyncContext(_CallContext):
+    def add_done_callback(self, callback):
+        saved = copy_context()
+        return self._context.add_done_callback(lambda _: saved.run(callback, self))
 
 
 class _Server:
@@ -19,12 +41,13 @@ class _Server:
         call = getattr(handler, kind)
         factory = getattr(grpc, f"{kind}_rpc_method_handler")
         codecs = handler.request_deserializer, handler.response_serializer
+
         if inspect.isasyncgenfunction(call):
 
             @wraps(call)
-            async def async_stream(*args, **kwargs):
+            async def async_stream(request, context, *args, **kwargs):
                 with _bind(*scope):
-                    async for item in call(*args, **kwargs):
+                    async for item in call(request, _AsyncContext(context), *args, **kwargs):
                         yield item
 
             return factory(async_stream, *codecs)
@@ -32,25 +55,25 @@ class _Server:
         if inspect.iscoroutinefunction(call):
 
             @wraps(call)
-            async def async_unary(*args, **kwargs):
+            async def async_unary(request, context, *args, **kwargs):
                 with _bind(*scope):
-                    return await call(*args, **kwargs)
+                    return await call(request, _AsyncContext(context), *args, **kwargs)
 
             return factory(async_unary, *codecs)
 
         if handler.response_streaming:
 
             @wraps(call)
-            def stream(*args, **kwargs):
+            def stream(request, context, *args, **kwargs):
                 with _bind(*scope):
-                    yield from call(*args, **kwargs)
+                    yield from call(request, _SyncContext(context), *args, **kwargs)
 
             return factory(stream, *codecs)
 
         @wraps(call)
-        def unary(*args, **kwargs):
+        def unary(request, context, *args, **kwargs):
             with _bind(*scope):
-                return call(*args, **kwargs)
+                return call(request, _SyncContext(context), *args, **kwargs)
 
         return factory(unary, *codecs)
 
