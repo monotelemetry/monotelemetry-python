@@ -19,7 +19,7 @@ def test_local_emitter_precedence_and_restoration(monkeypatch):
     other = mtel.Emitter("audit", sink=audit.append)
     with mtel.scope(file_id="F42"):
         with worker.scope():
-            assert mtel.Propagation().inject() == "file_id=F42"
+            assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
             mtel.event("start", emitter="sensor")
             mtel.init("default", sink=global_events.append)
             other.event("explicit")
@@ -36,7 +36,7 @@ def test_local_emitter_precedence_and_restoration(monkeypatch):
     assert audit[1]["context"] == {"file_id": "F43"}
     for record in [*global_events, *local, audit[0]]:
         assert record["context"] == {"file_id": "F42"}
-        assert record["source"]["location"].startswith("test_emitter.py:")
+        assert record["source"]["code_location"].startswith("test_emitter.py:")
 
 
 def test_concurrent_emitters_keep_task_context():
@@ -235,7 +235,7 @@ def test_log_capture_handles_formatter_errors(monkeypatch):
     assert [row["body"]["message"] for row in captured] == ["done"]
 
 
-def test_emitter_reports_callback_failures_once_and_keeps_draining(caplog):
+def test_emitter_reports_callback_failures_once_and_keeps_draining(capfd, caplog):
     captured = []
 
     def unavailable(event):
@@ -253,31 +253,32 @@ def test_emitter_reports_callback_failures_once_and_keeps_draining(caplog):
     )
     for _ in range(5):
         app.event("failed")
-    with pytest.raises(OSError, match="unavailable.*OSError.*5 times") as error:
-        app.flush()
-    assert "private details" not in str(error.value)
+    message = capfd.readouterr().err
+    assert message.count("unavailable delivery failed (OSError)") == 1
+    assert "private details" not in message
+    app.flush()
+    assert not capfd.readouterr().err
     app.event("saved")
     app.flush()
     app.event("rejected")
-    with pytest.raises(OSError, match="ValueError") as error:
-        app.close()
-    assert "private details" not in str(error.value)
+    app.close()
+    message = capfd.readouterr().err
+    assert "ValueError" in message and "private details" not in message
     assert not caplog.records
     assert [item["name"] for item in captured] == ["failed"] * 5 + ["saved", "rejected"]
 
 
-def test_multiple_sinks_report_errors_together_without_logging(caplog):
+def test_multiple_sinks_report_errors_directly_without_logging(capfd, caplog):
     def first(event):
         raise ValueError()
 
     def second(event):
         raise PermissionError()
 
-    app = mtel.Emitter("test", sink=mtel.MultiSink(first, second))
+    app = mtel.Emitter("test", sink=mtel.MultiSink(first, mtel.FilterSink(second, lambda _: True)))
     app.event("comment.posted")
-    with pytest.raises(OSError) as failure:
-        app.flush()
-    assert "first delivery failed (ValueError)" in str(failure.value)
-    assert "second delivery failed (PermissionError)" in str(failure.value)
+    message = capfd.readouterr().err
+    assert "first delivery failed (ValueError)" in message
+    assert "FilterSink delivery failed (PermissionError)" in message
     assert not caplog.records
     app.close()

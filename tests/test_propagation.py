@@ -81,13 +81,17 @@ def test_future_trace_version_and_vendor_state():
 def test_combined_header_limits_and_bad_encoding():
     p = mtel.Propagation()
     full = ",".join(f"k{i}=ok" for i in range(64))
-    assert len(p.extract(full)) == 64
-    assert not p.extract(full, "more=1")
+    with p.receive({"Baggage": full}):
+        assert len(mtel.context()) == 64
+    with p.receive([("baggage", full), ("baggage", "more=1")]):
+        assert not mtel.context()
     wide = "b=" + "中" * 3000
-    assert not p.extract("a=1", wide)
+    with p.receive([("baggage", "a=1"), ("baggage", wide)]):
+        assert not mtel.context()
     with mtel.scope(user="U7"):
-        assert p.inject(wide) == wide
-    assert p.extract("valid=1,bad=%ZZ,utf=%FF") == {"valid": "1", "utf": "\ufffd"}
+        assert p.inject_headers({"baggage": wide}) == {}
+    with p.receive({"baggage": "valid=1,bad=%ZZ,utf=%FF"}):
+        assert mtel.context() == {"valid": "1", "utf": "\ufffd"}
     state = "," + ",".join(f"k{i}={'x' * 20}" for i in range(32))
     with p.receive([("traceparent", PARENT), ("tracestate", state)]):
         assert p.inject_headers()["tracestate"] == state
@@ -109,30 +113,42 @@ def test_baggage_properties_follow_inherited_fields_only():
     fields = {"post_id": "P42", "user_id": "U7"}
     rows = []
     app = mtel.Emitter("comments", sink=rows.append)
-    assert p.extract(header) == fields
     with p.receive([("baggage", header)]):
         assert mtel.context() == fields
         app.event("comment.posted")
         assert rows[0]["context"] == fields
         for value in ("P42", "P43"):
             with mtel.scope(post_id=value):
-                assert p.inject() == f"post_id={value},user_id=U7;vendor=a=b"
+                assert p.inject_headers()["baggage"] == f"post_id={value},user_id=U7;vendor=a=b"
         with p.receive([("baggage", "post_id=P9;other,extra=1;flag")]):
-            assert p.inject() == "extra=1;flag," + header
-        assert (
-            p.inject("post_id=explicit;manual") == "post_id=explicit;manual,user_id=U7;vendor=a=b"
-        )
-        assert p.inject() == header
-    assert p.inject() == ""
+            assert p.inject_headers()["baggage"] == "extra=1;flag," + header
+        assert p.inject_headers({"Baggage": "post_id=explicit;manual"}) == {
+            "baggage": "post_id=explicit;manual,user_id=U7;vendor=a=b"
+        }
+        assert p.inject_headers()["baggage"] == header
+    assert p.inject_headers() == {}
 
 
 def test_baggage_property_validation_and_budget():
     p = mtel.Propagation()
     raw = "a=1;old,b=2; flag ; k = v ,c=3;bad name,d=4;q=%ZZ,e=5;x=bad\nvalue"
     with p.receive([("baggage", raw), ("baggage", "a=2,b=3;")]):
-        assert p.inject() == "a=2,b=2;flag;k=v"
+        assert p.inject_headers()["baggage"] == "a=2,b=2;flag;k=v"
     raw = "a=1;v=" + "x" * (8192 - 6)
     with p.receive([("baggage", raw)]):
-        assert p.inject() == raw
-        assert p.inject("b=2") == "b=2"
-    assert p.extract(raw + "x") == {}
+        assert p.inject_headers()["baggage"] == raw
+        assert p.inject_headers({"baggage": "b=2"}) == {}
+    with p.receive({"baggage": raw + "x"}):
+        assert not mtel.context()
+
+
+def test_headers_round_trip_between_emitters():
+    records = []
+    app = mtel.Emitter("indexer", sink=records.append)
+    propagation = mtel.Propagation()
+    with mtel.scope(file_id="F=42"):
+        headers = propagation.inject_headers({"traceparent": PARENT})
+    with propagation.receive(headers):
+        app.event("file.indexed")
+    assert records[0]["context"] == {"file_id": "F=42"}
+    assert not mtel.context()

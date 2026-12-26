@@ -96,27 +96,26 @@ def test_duckdb_json_in_caller_transaction():
         assert db.execute('SELECT * FROM "select"').fetchall() == []
 
 
-def test_duckdb_recovers_after_failed_batches(caplog):
+def test_duckdb_recovers_after_failed_batches(capfd, caplog):
     with duckdb.connect() as db:
         sink = DuckDBSink(db)
-        with mtel.init("notifications", version="2.4.0", sink=sink) as app:
+        with mtel.init("notifications", service_version="2.4.0", sink=sink) as app:
             sink(COMMENT)
-            with pytest.raises(
-                OSError, match="DuckDBSink.*1 unconfirmed.*CatalogException"
-            ) as error:
-                app.flush()
-            assert COMMENT["name"] not in str(error.value)
+            app.flush()
+            message = capfd.readouterr().err
+            assert "DuckDBSink" in message and "table does not exist" in message
+            assert COMMENT["name"] not in message
             db.execute(SCHEMA)
             db.execute("CREATE UNIQUE INDEX event_names ON events (name)")
             sink(COMMENT)
             sink(COMMENT)
-            with pytest.raises(OSError, match="2 unconfirmed.*ConstraintException"):
-                app.flush()
+            app.flush()
+            assert "ConstraintException" in capfd.readouterr().err
             assert "DuckDBSink" not in caplog.text
             with mtel.scope(comment_id="C9"):
                 mtel.event("notification.sent", recipient_id="U2")
         assert db.execute("""
-            SELECT name, body.recipient_id, body.reason, source.version FROM events
+            SELECT name, body.recipient_id, body.reason, source.service_version FROM events
             WHERE context.comment_id = 'C9'
         """).fetchall() == [("notification.sent", "U2", None, "2.4.0")]
 
@@ -136,24 +135,19 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
         app = mtel.init("worker", sink=mtel.MultiSink(bad, mtel.TraceIdSink(good)))
         for index in range(6):
             mtel.event("task.failed", index=index, error=TimeoutError("offline"))
-        with pytest.raises(OSError, match="unconfirmed"):
-            app.flush()
+        app.flush()
         assert calls == 6
         assert db.execute("""
             SELECT body.index, body.error.exc_type, body.error.exc_message FROM events ORDER BY 1
         """).fetchall() == [(i, "TimeoutError", "offline") for i in (0, 2, 4)]
         app.event("task.finished", index=6)
-        with pytest.raises(OSError, match="unconfirmed"):
-            app.close()
+        app.close()
         assert db.execute("SELECT count(*) FROM events").fetchone() == (4,)
 
 
 def test_unreported_failures_do_not_hide_application_errors():
     with duckdb.connect() as db:
-        with (
-            pytest.raises(OSError, match="DuckDBSink"),
-            mtel.Emitter("comments", sink=DuckDBSink(db)) as app,
-        ):
+        with mtel.Emitter("comments", sink=DuckDBSink(db)) as app:
             app.event("comment.posted")
         with (
             pytest.raises(ValueError, match="application"),
@@ -163,7 +157,7 @@ def test_unreported_failures_do_not_hide_application_errors():
             raise ValueError("application")
 
 
-def test_invalid_events_report_a_reason_without_body_data(caplog, monkeypatch):
+def test_invalid_events_report_a_reason_without_body_data(capfd, caplog, monkeypatch):
     with duckdb.connect() as db:
         db.execute(SCHEMA)
         sink = DuckDBSink(db)
@@ -171,24 +165,25 @@ def test_invalid_events_report_a_reason_without_body_data(caplog, monkeypatch):
         logger = logging.getLogger("monotelemetry._database")
         monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
         app.event("comment.posted", value=float("nan"), text="private data")
-        with pytest.raises(OSError, match="DuckDBSink.*1 invalid or oversized") as error:
-            app.flush()
-        assert "private data" not in str(error.value)
+        message = capfd.readouterr().err
+        assert "invalid or oversized" in message and "private data" not in message
+        app.flush()
         assert not caplog.records
         app.event("comment.posted", value=1)
         app.close()
         assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
 
 
-def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks():
+def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks(capfd):
     def reject(event):
         raise LookupError("filter failed")
 
     with duckdb.connect() as db:
         db.execute(SCHEMA)
         outputs = mtel.MultiSink(mtel.FilterSink(DuckDBSink(db), reject), DuckDBSink(db))
-        with pytest.raises(OSError, match="LookupError"), mtel.init("files", sink=outputs):
+        with mtel.init("files", sink=outputs):
             mtel.event("file.uploaded")
+        assert "LookupError" in capfd.readouterr().err
         assert db.execute("SELECT name FROM events").fetchall() == [("file.uploaded",)]
 
 
@@ -211,3 +206,32 @@ def test_default_emitter_is_released_when_its_sink_closes():
             ("uploads", "file.uploaded"),
             ("indexer", "log"),
         ]
+
+
+@pytest.mark.parametrize("close_default_first", [True, False])
+def test_shared_database_sink_stays_open_for_the_last_emitter(close_default_first, capfd):
+    with duckdb.connect() as db:
+        db.execute(SCHEMA)
+        sink = DuckDBSink(db)
+        app = mtel.init("uploads", service_version="2.4.1", sink=sink)
+        worker = mtel.Emitter(
+            "indexer",
+            sink=mtel.MultiSink(mtel.TraceIdSink(sink), mtel.NameFilterSink(sink, lambda _: False)),
+        )
+        first, last = (app, worker) if close_default_first else (worker, app)
+        with mtel.scope(file_id="F42"):
+            mtel.event("file.uploaded")
+            worker.event("file.indexed")
+            first.close()
+            first.close()
+            assert db.execute("SELECT count(*) FROM events").fetchone() == (2,)
+            last.event("file.updated")
+            last.close()
+        rows = db.execute("SELECT name, context.file_id FROM events ORDER BY name").fetchall()
+        assert rows == [("file.indexed", "F42"), ("file.updated", "F42"), ("file.uploaded", "F42")]
+        assert db.execute("""
+            SELECT source.service_version FROM events WHERE name = 'file.uploaded'
+        """).fetchone() == ("2.4.1",)
+        assert not capfd.readouterr().err
+        last.event("file.closed")
+        assert "emitter is closed" in capfd.readouterr().err

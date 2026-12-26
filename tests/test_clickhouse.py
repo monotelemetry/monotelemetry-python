@@ -43,7 +43,7 @@ def test_clickhouse_events(client):
     )
     sink = ClickHouseSink(client)
     with mtel.init(
-        "notifications", version="2.4.1", process_id=7, node={"primary": True}, sink=sink
+        "notifications", service_version="2.4.1", process_id=7, node={"primary": True}, sink=sink
     ):
         sink(comment)
         with mtel.scope(**comment["context"]):
@@ -61,35 +61,34 @@ def test_clickhouse_events(client):
     }
     assert mentions == 2
     assert client.query("""
-        SELECT name, body.recipient_id.:String, body.reason.:String, source.version.:String,
+        SELECT name, body.recipient_id.:String, body.reason.:String, source.service_version.:String,
                source.process_id.:Int64, source.node.primary.:Bool
         FROM events
         WHERE context['comment_id'] = 'C9' AND source.service.:String = 'notifications'
     """).result_rows == [("notification.sent", "U2", None, "2.4.1", 7, True)]
 
 
-def test_clickhouse_missing_table(client):
+def test_clickhouse_missing_table(capfd, client):
     table = f"missing_{uuid4().hex}"
     with mtel.init("comments", sink=ClickHouseSink(client, f"default.{table}")) as app:
         mtel.event("comment.posted", mentions=2)
-        with pytest.raises(OSError, match="unconfirmed"):
-            app.flush()
+        app.flush()
+        assert "ClickHouseSink batch write failed" in capfd.readouterr().err
     assert (
         client.command("EXISTS TABLE default.{table:Identifier}", parameters={"table": table}) == 0
     )
 
 
-def test_delivery_report_includes_rejection_and_write_timeout_once(caplog):
+def test_delivery_report_includes_rejection_and_write_timeout_once(capfd, caplog):
     client = Mock(spec=Client)
     client.raw_insert.side_effect = TimeoutError("private address")
     with mtel.Emitter("comments", sink=ClickHouseSink(client)) as app:
         app.event("comment.invalid", value=float("nan"))
         app.event("comment.posted")
-        with pytest.raises(OSError) as failure:
-            app.flush()
-        message = str(failure.value)
-        assert "1 invalid or oversized" in message
-        assert "1 unconfirmed (TimeoutError)" in message
+        app.flush()
+        message = capfd.readouterr().err
+        assert "invalid or oversized" in message
+        assert "write timed out" in message
         assert "private address" not in message
         assert not caplog.records
         app.flush()

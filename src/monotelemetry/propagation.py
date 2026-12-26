@@ -1,12 +1,14 @@
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import cast
 from urllib.parse import quote, unquote
 
 from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper
 from ._otel import _current_span, _Source
 
+_Headers = Mapping[str, str] | Iterable[tuple[str, str]]
 _RESERVED = {"trace_id", "span_id", "trace_flags", "traceId", "spanId", "traceFlags"}
 _VALID_KEY = re.compile(r"[a-zA-Z0-9!#$%&'*+.^_`|~-]+")
 _INVALID_VALUE = re.compile(r'[^\x21-\x7e]|["\\,;]|%(?![a-fA-F0-9]{2})')
@@ -15,6 +17,12 @@ _STATE_KEY = re.compile(
     r"[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13}"
 )
 _REMOTE: ContextVar[tuple[str, str] | None] = ContextVar("monotelemetry.remote", default=None)
+
+
+def _header_items(headers: _Headers) -> Iterable[tuple[str, str]]:
+    if isinstance(headers, Mapping):
+        return cast(Mapping[str, str], headers).items()
+    return headers
 
 
 def _valid_key(key: str) -> bool:
@@ -70,7 +78,8 @@ class Propagation:
             raise TypeError("trace_context must be a bool")
         self._trace = trace_context
 
-    def inject(self, existing: str = "") -> str:
+    @staticmethod
+    def _baggage(existing: str) -> str:
         values, properties = _bindings()
         size = len(existing.encode("utf-8", errors="replace"))
         if size >= 8192:
@@ -92,9 +101,6 @@ class Propagation:
             additional.append(member)
             size += length
         return ",".join(([existing] if existing else []) + additional)
-
-    def extract(self, *headers: str) -> dict[str, str]:
-        return self._decode(headers).values
 
     @staticmethod
     def _decode(headers: Iterable[str]) -> _Bindings:
@@ -162,19 +168,19 @@ class Propagation:
         state = ",".join(states)
         return fields, (parent, state if _valid_state(state) else "")
 
-    def receive(self, headers: Iterable[tuple[str, str]]):
-        return _bind(*self._incoming(headers))
+    def receive(self, headers: _Headers):
+        return _bind(*self._incoming(_header_items(headers)))
 
-    def inject_headers(self, headers: Iterable[tuple[str, str]] = ()) -> dict[str, str]:
+    def inject_headers(self, headers: _Headers = ()) -> dict[str, str]:
         baggage = []
         has_trace = False
-        for key, value in headers:
+        for key, value in _header_items(headers):
             if key.lower() == "baggage" and isinstance(value, str):
                 baggage.append(value)
             if key.lower() in ("traceparent", "tracestate"):
                 has_trace = True
         existing = ",".join(baggage)
-        value = self.inject(existing)
+        value = self._baggage(existing)
         result = {"baggage": value} if value != existing else {}
         remote = _REMOTE.get()
         if self._trace and remote and not has_trace:

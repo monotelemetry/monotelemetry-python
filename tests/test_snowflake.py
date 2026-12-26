@@ -86,7 +86,7 @@ def test_snowflake_events(warehouse):
         time="2026-05-14T09:14:08.123456789Z",
         name="comment.posted",
         body={"mentions": 2, "details": [True, None, {"text": "O'Brien 的评论 50%"}]},
-        source={"service": "comments", "version": "2.4.1"},
+        source={"service": "comments", "service_version": "2.4.1"},
         context={"user_id": "U7", "comment_id": "C9"},
     )
     sink = SnowflakeSink(connection)
@@ -112,14 +112,14 @@ def test_snowflake_events(warehouse):
     assert notification["body"] == {"recipient_id": "U2"}
 
 
-def test_snowflake_refused_and_unconfirmed_writes(warehouse, caplog):
+def test_snowflake_refused_and_unconfirmed_writes(capfd, warehouse, caplog):
     connection, queries = warehouse
     tables = ["analytics.public.missing", "empty"]
     for table in tables:
         with mtel.Emitter("notifications", sink=SnowflakeSink(connection, table)) as app:
             app.event("notification.sent", recipient_id="U2")
-            with pytest.raises(OSError, match="unconfirmed"):
-                app.flush()
+            app.flush()
+            assert "SnowflakeSink batch write failed" in capfd.readouterr().err
         assert not connection.is_closed()
     assert [q["bindings"]["1"]["value"] for q in queries] == tables
     for secret in ("test-password", "test-session", "test-master"):

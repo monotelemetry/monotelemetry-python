@@ -23,7 +23,7 @@ class LoggingHandler(logging.Handler):
             body = _LogBody(
                 message=record.getMessage(), levelname=record.levelname, levelno=record.levelno
             )
-            body.pathname = "" if "location" in emitter._source else record.pathname
+            body.pathname = "" if "code_location" in emitter._source else record.pathname
             body.function = record.funcName
             if record.exc_info and record.exc_info[1] is not None:
                 body.update(_exception(record.exc_info[1], record.exc_info[2]))
@@ -44,7 +44,7 @@ class LoggingHandler(logging.Handler):
                 name = "log"
             source = {
                 "component": record.name,
-                "location": f"{os.path.basename(record.pathname)}:{record.lineno}",
+                "code_location": f"{os.path.basename(record.pathname)}:{record.lineno}",
             }
             _emit(
                 emitter,

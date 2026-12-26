@@ -23,7 +23,7 @@ otlp = [
     "monotelemetry[opentelemetry]",
     "opentelemetry-exporter-otlp-proto-http>=1.45.2,!=1.46.0,<2",
 ]
-postgres = ["psycopg[binary]>=3.2,<4"]
+postgres = ["psycopg[binary,pool]>=3.2,<4"]
 scopedb = ["pyscopedb>=0.1,<0.2; python_version >= '3.11'"]
 snowflake = ["snowflake-connector-python>=4,<6"]
 

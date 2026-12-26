@@ -3,16 +3,16 @@ import logging
 import os
 import sys
 import threading
-from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
-from time import time_ns
-from types import FunctionType, TracebackType
+from time import monotonic, time_ns
+from types import FunctionType, MethodType, TracebackType
 from typing import Any, NamedTuple, TypedDict
+from weakref import WeakSet
 
 from ._otel import _Source, attach_span, instrumentation_suppressed
 
@@ -31,9 +31,9 @@ class _Bindings(NamedTuple):
 
 
 _active: ContextVar[_Bindings] = ContextVar("monotelemetry.context")
-_delivering: "ContextVar[bool | Emitter]" = ContextVar("monotelemetry.delivering", default=False)
+_delivering: ContextVar[bool] = ContextVar("monotelemetry.delivering", default=False)
 _stdout_lock = threading.Lock()
-_init_lock = threading.Lock()
+_init_lock = threading.RLock()
 
 
 def _suppressed() -> bool:
@@ -62,81 +62,81 @@ def _select(sink: Sink, name: str) -> Sink | None:
     return sink if _enabled(sink, name) else None
 
 
-class _Attempt:
-    error: type[Exception] | None = None
+_recent: dict[str, float] = {}
+_warn_lock = threading.Lock()
+
+
+def _warn(message: str) -> None:
+    with _warn_lock:
+        now = monotonic()
+        if now < _recent.get(message, 0):
+            return
+        if len(_recent) >= 64:
+            del _recent[next(iter(_recent))]
+        _recent[message] = now + 60
+    with suppress(OSError):
+        os.write(2, f"MonoTelemetry: {message}\n".encode("utf-8", "replace"))
+
+
+class _Isolate:
+    def __init__(self, output: object, action: str):
+        self.output = output
+        self.action = action
 
     def __enter__(self):
-        return self
+        self.token = _delivering.set(True)
 
     def __exit__(self, exc_type, exc, traceback) -> bool:
-        if isinstance(exc, Exception):
-            self.error = type(exc)
+        try:
+            if not isinstance(exc, Exception):
+                return False
+            output = self.output.func if isinstance(self.output, partial) else self.output
+            if isinstance(output, MethodType):
+                output = output.__self__
+            name = output.__name__ if isinstance(output, FunctionType) else type(output).__name__
+            reason = type(exc).__name__
+            with suppress(Exception):
+                status = getattr(exc, "http_status", None)
+                if isinstance(status, int) and 400 <= status < 600:
+                    reason = f"HTTP {status}"
+                elif reason in ("UndefinedTable", "CatalogException") and "does not exist" in str(
+                    exc
+                ):
+                    reason = "table does not exist"
+                elif isinstance(exc, TimeoutError):
+                    reason = "write timed out"
+                elif isinstance(exc, ConnectionRefusedError):
+                    reason = "connection refused"
+            _warn(f"{name} {self.action} ({reason})")
             return True
-        return False
+        finally:
+            _delivering.reset(self.token)
 
 
-@contextmanager
-def _isolate(output: object, action: str, owner: "Emitter | None" = None):
-    token = _delivering.set(owner) if owner is not None else None
-    try:
-        with _Attempt() as attempt:
-            yield
-        if attempt.error is not None:
-            emitter = _delivering.get()
-            if isinstance(emitter, Emitter):
-                name = (
-                    output.__name__ if isinstance(output, FunctionType) else type(output).__name__
-                )
-                with emitter._lock:
-                    emitter._failures[f"{name} {action} failed ({attempt.error.__name__})"] += 1
-    finally:
-        if token is not None:
-            _delivering.reset(token)
-
-
-def _finish(sink: Sink, *, close: bool, errors: list[str]) -> None:
-    from ._database import BatchSink
-
+def _outputs(sink: Sink) -> Iterator[Sink]:
     pending = [sink]
     seen = set()
-    timed_out = False
-    token = _delivering.set(True)
-    try:
-        while pending:
-            output = pending.pop()
-            if id(output) in seen:
-                continue
-            seen.add(id(output))
-            if isinstance(output, MultiSink):
-                pending.extend(reversed(output._sinks))
-                continue
-            if isinstance(output, _Wrapper):
-                pending.append(output._sink)
-                continue
-            if isinstance(output, BatchSink):
-                try:
-                    if close:
-                        output.close()
-                    else:
-                        output.flush()
-                except OSError as exc:
-                    errors.append(str(exc))
-                    timed_out |= isinstance(exc, TimeoutError)
-                continue
-            with _Attempt() as attempt:
-                finish = getattr(output, "close", None) if close else None
-                if finish is None:
-                    finish = getattr(output, "flush", None)
-                if finish is not None and finish() is False:
-                    errors.append(f"{type(output).__name__} failed to drain")
-            if attempt.error is not None:
-                errors.append(f"{type(output).__name__} failed to drain ({attempt.error.__name__})")
-                timed_out |= issubclass(attempt.error, TimeoutError)
-    finally:
-        _delivering.reset(token)
-    if errors:
-        error = TimeoutError if timed_out else OSError
-        raise error("\n".join(errors))
+    while pending:
+        output = pending.pop()
+        if id(output) in seen:
+            continue
+        seen.add(id(output))
+        if isinstance(output, MultiSink):
+            pending.extend(reversed(output._sinks))
+            continue
+        if isinstance(output, _Wrapper):
+            pending.append(output._sink)
+            continue
+        yield output
+
+
+def _finish(output: Sink, *, close: bool) -> None:
+    with _Isolate(output, "close failed" if close else "flush failed"):
+        finish = getattr(output, "close", None) if close else None
+        if finish is None:
+            finish = getattr(output, "flush", None)
+        if finish is not None and finish() is False:
+            _warn(f"{type(output).__name__} could not finish pending writes")
 
 
 class MultiSink:
@@ -151,7 +151,7 @@ class MultiSink:
     def _select(self, name: str) -> Sink | None:
         selected = []
         for sink in self._sinks:
-            with _isolate(sink, "filter"):
+            with _Isolate(sink, "filter failed"):
                 target = _select(sink, name)
                 if target is not None:
                     selected.append(target)
@@ -160,7 +160,7 @@ class MultiSink:
     @staticmethod
     def _deliver(sinks: list[Sink], event: Event) -> None:
         for sink in sinks:
-            with _isolate(sink, "delivery"):
+            with _Isolate(sink, "delivery failed"):
                 sink(deepcopy(event))
 
     def __call__(self, event: Event) -> None:
@@ -215,8 +215,10 @@ class Emitter(AbstractContextManager):
     def __init__(self, /, service: str, *, sink: Sink = _stdout, **source: Any):
         self._source = {"service": service, **deepcopy(source)}
         self._sink = sink
-        self._lock = threading.Lock()
-        self._failures: Counter[str] = Counter()
+        self._outputs = tuple(_outputs(sink))
+        self._closed = False
+        with _init_lock:
+            _emitters.add(self)
 
     @contextmanager
     def scope(self, /, **fields: str) -> Iterator["Emitter"]:
@@ -230,33 +232,29 @@ class Emitter(AbstractContextManager):
     def event(self, name: str, /, **body: Any) -> None:
         _emit(self, name, body)
 
-    def _drain(self, *, close: bool) -> None:
-        with self._lock:
-            errors = [
-                f"{reason} ({count} times)" if count > 1 else reason
-                for reason, count in self._failures.items()
-            ]
-            self._failures.clear()
-        _finish(self._sink, close=close, errors=errors)
-
     def flush(self) -> None:
-        self._drain(close=False)
+        if not self._closed:
+            for output in self._outputs:
+                _finish(output, close=False)
 
     def close(self) -> None:
         global _default
         with _init_lock:
+            if self._closed:
+                return
+            self._closed = True
+            _emitters.discard(self)
             if _default is self:
                 _default = None
-        self._drain(close=True)
+            shared = {id(output) for app in _emitters for output in app._outputs}
+        for output in self._outputs:
+            _finish(output, close=id(output) not in shared)
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        if exc_type is None:
-            self.close()
-        else:
-            with suppress(OSError):
-                self.close()
+        self.close()
 
 
+_emitters = WeakSet[Emitter]()
 _local = ContextVar[Emitter]("monotelemetry.emitter")
 _default: Emitter | None = None
 
@@ -332,7 +330,10 @@ def _emit(
 ) -> None:
     if _delivering.get():
         return
-    with _isolate(emitter._sink, "delivery", emitter):
+    if emitter._closed:
+        _warn("dropped an event because the emitter is closed")
+        return
+    with _Isolate(emitter._sink, "delivery failed"):
         target = _select(emitter._sink, name)
         if target is None:
             return
@@ -345,7 +346,7 @@ def _emit(
             component = frame.f_globals.get("__name__", "__main__")
             if component == "__main__":
                 component = os.path.splitext(file)[0]
-            source = {"component": component, "location": f"{file}:{frame.f_lineno}"}
+            source = {"component": component, "code_location": f"{file}:{frame.f_lineno}"}
         origin = source if isinstance(source, _Source) else _Source(source)
         origin.update(emitter._source)
         origin.observed_ns = time_ns()

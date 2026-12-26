@@ -17,7 +17,7 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util.types import AnyValue
 
-from .._core import Event, _Source
+from .._core import Event, _Source, _warn
 from ..logging import _LogBody
 
 if find_spec("opentelemetry.logs") is not None:
@@ -40,17 +40,17 @@ else:
 _NO_SPAN = set_span_in_context(INVALID_SPAN, Context())
 _RESOURCE_KEYS = {
     "service": "service.name",
-    "version": "service.version",
-    "instance_id": "service.instance.id",
-    "env": "deployment.environment.name",
-    "region": "cloud.region",
-    "zone": "cloud.availability_zone",
+    "service_version": "service.version",
+    "service_instance_id": "service.instance.id",
+    "environment": "deployment.environment.name",
+    "cloud_region": "cloud.region",
+    "cloud_availability_zone": "cloud.availability_zone",
     "host": "host.name",
     "process_id": "process.pid",
-    "cluster": "k8s.cluster.name",
-    "namespace": "k8s.namespace.name",
-    "pod": "k8s.pod.name",
-    "container": "k8s.container.name",
+    "k8s_cluster": "k8s.cluster.name",
+    "k8s_namespace": "k8s.namespace.name",
+    "k8s_pod": "k8s.pod.name",
+    "k8s_container": "k8s.container.name",
 }
 
 
@@ -180,7 +180,7 @@ def _encode(event: Event, resource: Resource | None):
             and body.get("dropped_attributes_count") == origin.dropped_attributes
         ):
             del body["dropped_attributes_count"]
-    location = source.get("location")
+    location = source.get("code_location")
     if isinstance(location, str):
         path, _, line = location.rpartition(":")
         _, colon, suffix = path.rpartition(":")
@@ -191,7 +191,7 @@ def _encode(event: Event, resource: Resource | None):
             attrs.setdefault("code.file.path", path)
             attrs.setdefault("code.line.number", number)
             if attrs["code.file.path"] == path and attrs["code.line.number"] == number:
-                del local["location"]
+                del local["code_location"]
                 if attrs.get("code.filepath") == path:
                     del attrs["code.filepath"]
                 if type(attrs.get("code.lineno")) is int and attrs["code.lineno"] == number:
@@ -241,6 +241,7 @@ class OpenTelemetrySink:
     def __init__(self, provider: LoggerProvider):
         self._provider = provider
         self._resource: Resource | None = provider.resource
+        self._processor: LogRecordProcessor | None = None
 
     @classmethod
     def from_processor(cls, processor: LogRecordProcessor) -> "OpenTelemetrySink":
@@ -248,7 +249,12 @@ class OpenTelemetrySink:
         provider.add_log_record_processor(processor)
         sink = cls(provider)
         sink._resource = None
+        sink._processor = processor
         return sink
+
+    def flush(self) -> None:
+        if self._processor is not None and not self._processor.force_flush():
+            _warn("OpenTelemetrySink could not flush pending logs")
 
     def enabled(self, name: str) -> bool:
         return not get_value(_SUPPRESS_INSTRUMENTATION_KEY)

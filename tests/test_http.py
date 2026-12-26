@@ -125,7 +125,7 @@ def test_notifications_to_otlp(monkeypatch):
                 "OTEL_EXPORTER_OTLP_ENDPOINT", f"http://127.0.0.1:{server.server_port}"
             )
             with otlp_sink() as sink, serve(app) as base:
-                mtel.init("notifications", sink=sink, instance_id="worker-1")
+                emitter = mtel.init("notifications", sink=sink, service_instance_id="worker-1")
                 with httpx.Client(base_url=base, event_hooks=httpx_hooks(outgoing)) as client:
                     with mtel.scope(user_id="U7", tenant_id="T9", request_id="R3"):
                         with mtel.scope(post_id="P42", comment_id="中文, = 50%"):
@@ -139,6 +139,8 @@ def test_notifications_to_otlp(monkeypatch):
                             }
                         assert "post_id" not in mtel.context()
                     assert client.post("/notify/U5").json() == {}
+                emitter.flush()
+                assert batches
         finally:
             server.shutdown()
             thread.join()
@@ -635,7 +637,7 @@ def test_span_locations_export_once_and_keep_conflicting_attributes():
     ]
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
-        assert "location" not in group_fields(attrs, "source")
+        assert "code_location" not in group_fields(attrs, "source")
         if record.event_name == "file.sent":
             assert attrs["code.file.path"].string_value == "send.py"
             assert attrs["code.line.number"].int_value == 8
@@ -837,21 +839,34 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
 
 def test_resource_aliases_and_colon_separated_locations():
     captured = []
+    custom = {
+        "deployment_environment": "development",
+        "location": "rack:12",
+        "version": "protocol-v1",
+        "instance_id": "i1",
+        "region": "north",
+        "zone": "private",
+        "cluster": "orders",
+        "namespace": "billing",
+        "pod": "group-a",
+        "container": "invoices",
+    }
     mtel.init(
         "comments",
         sink=captured.append,
-        version="2",
-        instance_id="i1",
-        env="prod",
-        region="eu",
-        zone="w1",
+        service_version="2",
+        service_instance_id="i1",
+        environment="prod",
+        cloud_region="eu",
+        cloud_availability_zone="w1",
         host="node",
         process_id="173",
-        cluster="cluster",
-        namespace="ns",
-        pod="p1",
-        container="web",
+        k8s_cluster="cluster",
+        k8s_namespace="ns",
+        k8s_pod="p1",
+        k8s_container="web",
         additional="source-only",
+        **custom,
     )
     for path in [
         r"C:\projects\comments.py:42",
@@ -865,16 +880,17 @@ def test_resource_aliases_and_colon_separated_locations():
         "file:18446744073709551616",
     ]:
         mtel.event("comment.saved")
-        captured[-1]["source"]["location"] = path
+        captured[-1]["source"]["code_location"] = path
     second = mtel.Emitter(
         "comments",
         sink=captured.append,
-        env="staging",
+        environment="staging",
         process_id="unknown",
+        **custom,
         **{"deployment.environment.name": "prod"},
     )
     second.event("comment.saved")
-    captured[-1]["source"]["location"] = "unavailable"
+    captured[-1]["source"]["code_location"] = "unavailable"
     resources = []
     with collect_logs(resources) as (records, sink):
         for event in captured:
@@ -897,14 +913,15 @@ def test_resource_aliases_and_colon_separated_locations():
     }
     explicit = {item.key: item.value for item in resources[-1].resource.attributes}
     assert "process.pid" not in explicit
+    assert not any(key.startswith("k8s.") for key in explicit)
     assert explicit["deployment.environment.name"].string_value == "prod"
     for index, (event, record) in enumerate(zip(captured, records, strict=True)):
         attrs = {item.key: item.value for item in record.attributes}
-        expected = {"component": event["source"]["component"]}
+        expected = {"component": event["source"]["component"], **custom}
         if index:
-            expected["location"] = event["source"]["location"]
+            expected["code_location"] = event["source"]["code_location"]
         if index == len(records) - 1:
-            expected.update(env="staging", process_id="unknown")
+            expected.update(environment="staging", process_id="unknown")
         else:
             expected["additional"] = "source-only"
         assert {k: v.string_value for k, v in group_fields(attrs, "source").items()} == expected
@@ -922,21 +939,22 @@ def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
         "comments",
         sink=captured.append,
         process_id=173,
-        region=node,
-        version=False,
-        location={"line": 12},
+        cloud_region=node,
+        env="sandbox",
+        service_version=False,
+        code_location={"line": 12},
         component="app",
     )
     with mtel.scope(post_id="42"), capture_logger("comments", mtel.LoggingHandler()) as logger:
         logger.warning("Saved", extra={"n": 1})
     assert captured[0]["source"]["component"] == "app"
-    assert captured[0]["source"]["location"] == {"line": 12}
+    assert captured[0]["source"]["code_location"] == {"line": 12}
     original = deepcopy(captured[0])
     resources = []
     with collect_logs(resources) as (records, sink):
         sink(captured[0])
     assert captured[0] == original
-    assert original["source"]["region"] == node
+    assert original["source"]["cloud_region"] == node
     assert original["context"] == {"post_id": "42"}
     resource = {item.key: item.value for item in resources[0].resource.attributes}
     assert set(resource) == {"service.name", "process.pid"}
@@ -944,10 +962,11 @@ def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
     attrs = {item.key: item.value for item in records[0].attributes}
     assert set(group_fields(attrs, "body")) == {"n"}
     source = group_fields(attrs, "source")
-    assert set(source) == {"region", "version", "location"}
-    assert source["version"].WhichOneof("value") == "bool_value"
-    assert fields(source["location"])["line"].int_value == 12
-    region = fields(source["region"])
+    assert set(source) == {"cloud_region", "env", "service_version", "code_location"}
+    assert source["env"].string_value == "sandbox"
+    assert source["service_version"].WhichOneof("value") == "bool_value"
+    assert fields(source["code_location"])["line"].int_value == 12
+    region = fields(source["cloud_region"])
     assert region["id"].int_value == 17
     assert region["active"].bool_value
     assert [v.string_value for v in region["roles"].array_value.values] == ["api", "worker"]
@@ -1177,7 +1196,7 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
             record = log_record.log_record
             assert record.attributes is not None
             assert record.attributes["source.service"] == "comments"
-            assert record.attributes["source.env"] == "prod"
+            assert record.attributes["source.environment"] == "prod"
             deliveries.append(record.event_name)
             logger.warning("exporting")
 
@@ -1195,7 +1214,9 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
     provider.add_log_record_processor(Processor())
     try:
         mtel.init(
-            "comments", env="prod", sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider))
+            "comments",
+            environment="prod",
+            sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider)),
         )
         mtel.event("comment.posted")
         assert deliveries == ["comment.posted"]

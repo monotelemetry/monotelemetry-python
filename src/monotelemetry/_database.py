@@ -1,11 +1,11 @@
 import atexit
 import json
 import re
-from collections import Counter, deque
+from collections import deque
 from contextlib import suppress
 from threading import Condition, Thread
 
-from ._core import Event, _Attempt, _delivering
+from ._core import Event, _delivering, _Isolate, _warn
 
 _BATCH_SIZE = 256
 _BUFFER_BYTES = 8 * 1024 * 1024
@@ -33,7 +33,6 @@ class BatchSink:
         self._submitted = 0
         self._finished = 0
         self._flush_to = 0
-        self._failures: Counter[str] = Counter()
         self._closed = False
         self._worker = Thread(target=self._run, name=type(self).__name__, daemon=True)
         self._worker.start()
@@ -57,15 +56,16 @@ class BatchSink:
             row = None
         with self._condition:
             if self._closed:
+                _warn(f"{type(self).__name__} dropped an event because the sink is closed")
                 return
             if row is None:
-                self._failures["invalid or oversized"] += 1
+                _warn(f"{type(self).__name__} dropped an invalid or oversized event")
                 return
             if (
                 len(self._pending) == self._pending.maxlen
                 or self._buffered + len(row) + 1 > _BUFFER_BYTES
             ):
-                self._failures["dropped because the queue was full"] += 1
+                _warn(f"{type(self).__name__} dropped an event because its queue is full")
                 return
             self._pending.append(row)
             self._buffered += len(row) + 1
@@ -94,12 +94,10 @@ class BatchSink:
                 count = min(self._batch_size, len(self._pending))
                 rows = [self._pending.popleft() for _ in range(count)]
                 self._buffered -= sum(len(row) + 1 for row in rows)
-            with _Attempt() as attempt:
+            with _Isolate(self, "batch write failed"):
                 self._write(rows)
             del rows
             with self._condition:
-                if attempt.error is not None:
-                    self._failures[f"unconfirmed ({attempt.error.__name__})"] += count
                 self._finished += count
                 self._condition.notify_all()
 
@@ -110,23 +108,16 @@ class BatchSink:
             if not self._condition.wait_for(
                 lambda: self._finished >= target, timeout=timeout_millis / 1000
             ):
-                raise TimeoutError(f"Timed out waiting for {type(self).__name__} to flush")
-            self._report()
+                _warn(f"{type(self).__name__} timed out waiting for pending writes")
 
     def _stop(self) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
-        self._worker.join()
+        self._worker.join(timeout=30)
+        if self._worker.is_alive():
+            _warn(f"{type(self).__name__} timed out waiting for pending writes")
 
     def close(self) -> None:
         self._stop()
         atexit.unregister(self._stop)
-        with self._condition:
-            self._report()
-
-    def _report(self) -> None:
-        if self._failures:
-            details = ", ".join(f"{count} {reason}" for reason, count in self._failures.items())
-            self._failures.clear()
-            raise OSError(f"{type(self).__name__}: {details}")

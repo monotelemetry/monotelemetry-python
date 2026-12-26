@@ -8,7 +8,7 @@ import monotelemetry as mtel
 from monotelemetry.bigquery import BigQuerySink
 
 
-def test_bigquery_json_and_row_errors():
+def test_bigquery_json_and_row_errors(capfd):
     client = Mock(spec=Client)
     client.insert_rows_json.side_effect = [[], [{"index": 0, "errors": [{"reason": "invalid"}]}]]
     with pytest.raises(ValueError):
@@ -24,8 +24,8 @@ def test_bigquery_json_and_row_errors():
         assert json.loads(rows[0]["body"]) == {"data": ["中文", None, True, 42]}
         assert json.loads(rows[0]["source"])["service"] == "comments"
         emitter.event("rejected")
-        with pytest.raises(OSError, match="unconfirmed"):
-            emitter.flush()
+        emitter.flush()
+        assert "BigQuerySink batch write failed" in capfd.readouterr().err
 
 
 def test_emulator():

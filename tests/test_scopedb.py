@@ -42,7 +42,7 @@ def test_scopedb_ingest():
     with scopedb(ingest) as client:
         with mtel.init(
             "comments",
-            version="2.4.1",
+            service_version="2.4.1",
             sink=ScopeDBSink(client, f"analytics.app.{catalog['name']}"),
         ) as app:
             details = {"ids": [1, 2**64 - 1, -(2**63)], "values": [True, None, "雪", 0.25]}
@@ -65,8 +65,8 @@ def test_scopedb_ingest():
     assert set(first) == {column["name"] for column in catalog["columns"]}
     assert first["time"].endswith("Z") and len(first["time"]) == 30
     assert first["source"]["service"] == "comments"
-    assert first["source"]["version"] == "2.4.1"
-    assert first["source"]["location"].startswith("test_scopedb.py:")
+    assert first["source"]["service_version"] == "2.4.1"
+    assert first["source"]["code_location"].startswith("test_scopedb.py:")
     assert first["context"] == {"comment_id": "C9", "user_id": "U7"}
     assert first["body"] == {
         "mentions": 2,
@@ -75,7 +75,7 @@ def test_scopedb_ingest():
     assert received[1]["context"] == {}
 
 
-def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog):
+def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(capfd, caplog):
     requests = []
 
     def ingest(request):
@@ -88,11 +88,11 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog)
     with scopedb(ingest) as client:
         app = mtel.init("comments", sink=ScopeDBSink(client, "missing"))
         mtel.event("refused")
-        with pytest.raises(OSError, match="unconfirmed"):
-            app.flush()
+        app.flush()
+        assert "HTTP 404" in capfd.readouterr().err
         mtel.event("unconfirmed")
-        with pytest.raises(OSError, match="1 unconfirmed"):
-            app.close()
+        app.close()
+        assert "ScopeDBSink batch write failed" in capfd.readouterr().err
         app.close()
         mtel.event("closed")
     path = "/v1/catalog/databases/scopedb/schemas/public/tables/missing/ingest"
@@ -101,7 +101,7 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(caplog)
 
 
 @pytest.mark.parametrize("capacity", [3, 2048])
-def test_scopedb_slow_server_and_bounded_queue(capacity, caplog):
+def test_scopedb_slow_server_and_bounded_queue(capfd, capacity, caplog):
     started = Event()
     release = Event()
     received = []
@@ -119,14 +119,14 @@ def test_scopedb_slow_server_and_bounded_queue(capacity, caplog):
             mtel.event("queued", index=0)
             try:
                 assert started.wait(3)
-                with pytest.raises(TimeoutError, match="ScopeDBSink"):
-                    sink.flush(timeout_millis=1)
+                sink.flush(timeout_millis=1)
+                assert "timed out" in capfd.readouterr().err
                 for index in range(1, capacity + 2):
                     mtel.event("queued", index=index)
             finally:
                 release.set()
-            with pytest.raises(OSError, match="1 dropped because the queue was full"):
-                app.flush()
+            app.flush()
+            assert "queue is full" in capfd.readouterr().err
             assert "ScopeDBSink" not in caplog.text
             assert received == list(range(capacity + 1))
             mtel.event("recovered", index=capacity + 2)
