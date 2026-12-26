@@ -1,7 +1,7 @@
 import logging
 import os
 
-from ._core import _current_emitter, _emit, _suppressed
+from ._core import _current_emitter, _emit, _exception, _suppressed
 from ._otel import _current_span
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
@@ -26,15 +26,7 @@ class LoggingHandler(logging.Handler):
             body.pathname = "" if "location" in emitter._source else record.pathname
             body.function = record.funcName
             if record.exc_info and record.exc_info[1] is not None:
-                exc = record.exc_info[1]
-                cls = type(exc)
-                body["exc_type"] = (
-                    cls.__qualname__
-                    if cls.__module__ == "builtins"
-                    else f"{cls.__module__}.{cls.__qualname__}"
-                )
-                body["exc_message"] = str(exc)
-                body["exc_text"] = logging.Formatter().formatException(record.exc_info)
+                body.update(_exception(record.exc_info[1], record.exc_info[2]))
             elif record.exc_text and record.exc_text.strip():
                 body["exc_text"] = record.exc_text
             if record.stack_info:

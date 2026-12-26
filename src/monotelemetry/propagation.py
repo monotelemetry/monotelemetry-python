@@ -1,10 +1,10 @@
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from urllib.parse import quote, unquote
 
-from ._core import Event, _activate, _Bindings, _bindings, _enabled
+from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper
 from ._otel import _current_span, _Source
 
 _RESERVED = {"trace_id", "span_id", "trace_flags", "traceId", "spanId", "traceFlags"}
@@ -187,14 +187,8 @@ class Propagation:
         return result
 
 
-class TraceIdSink:
-    def __init__(self, sink: Callable[[Event], None]):
-        self._sink = sink
-
-    def enabled(self, name: str) -> bool:
-        return _enabled(self._sink, name)
-
-    def __call__(self, event: Event) -> None:
+class TraceIdSink(_Wrapper):
+    def _deliver(self, sink: Sink, event: Event) -> None:
         fields = event["context"]
         if "trace_id" not in fields:
             source = event["source"]
@@ -203,7 +197,7 @@ class TraceIdSink:
             elif remote := _REMOTE.get():
                 trace_id = remote[0][3:35]
             else:
-                return self._sink(event)
+                return sink(event)
             event = Event(
                 time=event["time"],
                 name=event["name"],
@@ -211,4 +205,4 @@ class TraceIdSink:
                 source=event["source"],
                 context={**fields, "trace_id": trace_id},
             )
-        self._sink(event)
+        sink(event)

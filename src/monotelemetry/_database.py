@@ -154,5 +154,6 @@ class BatchSink(AbstractContextManager):
         with self._condition:
             return self._dropped == self._reported
 
-    def __exit__(self, *exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if not self._closed and not self.close() and exc_type is None:
+            raise OSError(f"{type(self).__name__} could not deliver all events")

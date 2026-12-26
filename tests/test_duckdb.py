@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import duckdb
+import pytest
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
 
 import monotelemetry as mtel
@@ -119,3 +120,37 @@ def test_duckdb_recovers_after_failed_batches(caplog):
             SELECT name, body.recipient_id, body.reason, source.version FROM events
             WHERE context.comment_id = 'C9'
         """).fetchall() == [("notification.sent", "U2", None, "2.4.0")]
+
+
+def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
+    calls = 0
+
+    def alternate(name):
+        nonlocal calls
+        calls += 1
+        return calls % 2 == 1
+
+    with duckdb.connect() as db:
+        db.execute(SCHEMA)
+        bad = DuckDBSink(db, "missing_table")
+        good = mtel.NameFilterSink(DuckDBSink(db), alternate)
+        app = mtel.init("worker", sink=mtel.MultiSink(bad, mtel.TraceIdSink(good)))
+        for index in range(6):
+            mtel.event("task.failed", index=index, error=TimeoutError("offline"))
+        assert not app.flush()
+        assert calls == 6
+        assert db.execute("""
+            SELECT body.index, body.error.exc_type, body.error.exc_message FROM events ORDER BY 1
+        """).fetchall() == [(i, "TimeoutError", "offline") for i in (0, 2, 4)]
+        app.event("task.finished", index=6)
+        assert not app.close()
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (4,)
+
+
+def test_unreported_failures_do_not_hide_application_errors():
+    with duckdb.connect() as db:
+        with pytest.raises(OSError, match="DuckDBSink"), DuckDBSink(db) as sink:
+            sink(COMMENT)
+        with pytest.raises(ValueError, match="application"), DuckDBSink(db) as sink:
+            sink(COMMENT)
+            raise ValueError("application")
