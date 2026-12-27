@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12', '3.14']
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - '127.0.0.1:5432:5432'
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: '1'
+        ports:
+          - '127.0.0.1:8123:8123'
+        options: --health-cmd "clickhouse-client --query 'SELECT 1'" --health-interval 2s --health-timeout 5s --health-retries 20
+      bigquery:
+        image: ghcr.io/goccy/bigquery-emulator@sha256:f4e428d265a93dc5ce36c294e1c584c7c9b384117d47ab8ddbb63d8d50b7f393
+        env:
+          BIGQUERY_EMULATOR_PROJECT: mtel-local
+          BIGQUERY_EMULATOR_DATASET: telemetry
+        ports:
+          - '127.0.0.1:9050:9050'
+    env:
+      MTEL_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
+      MTEL_BIGQUERY_EMULATOR: http://127.0.0.1:9050
+      MTEL_CLICKHOUSE_PORT: '8123'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --all-extras
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - name: Apply the BigQuery schema
+        run: |
+          jq -Rs '{query: ., useLegacySql: false, defaultDataset: {projectId: "mtel-local", datasetId: "telemetry"}}' src/monotelemetry/schemas/bigquery/schema.sql |
+            curl --fail-with-body --silent --show-error --json @- "$MTEL_BIGQUERY_EMULATOR/bigquery/v2/projects/mtel-local/queries"
+      - run: uv run --no-sync pytest -q
+      - run: uv build --no-sources
