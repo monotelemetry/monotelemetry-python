@@ -1,5 +1,7 @@
 # Changelog
 
-## Unreleased
+## v0.0.1 (2026-12-27)
 
-- Record scoped events with `monotelemetry` and use `OpenTelemetrySink` and `SpanEventProcessor` from `monotelemetry.opentelemetry` for log export and span capture.
+- Record events with `monotelemetry.event` and bind context with `monotelemetry.scope` across synchronous and asynchronous calls.
+- Propagate W3C Baggage and Trace Context through HTTP and gRPC integrations.
+- Send events to the terminal, databases or OpenTelemetry. Capture records from Python logging, Loguru and OpenTelemetry spans.
