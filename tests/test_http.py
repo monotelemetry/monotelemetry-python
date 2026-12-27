@@ -40,6 +40,7 @@ from opentelemetry.trace import (
 from werkzeug.serving import make_server
 
 import monotelemetry as mtel
+from monotelemetry import opentelemetry as otel
 from monotelemetry.http import ASGI, WSGI, httpx_hooks, mount_requests
 from monotelemetry.opentelemetry import OpenTelemetrySink, SpanEventProcessor
 
@@ -245,6 +246,9 @@ def test_requests_session_mounts_on_one_origin_only():
         mount_requests(client, base, mtel.Propagation())
         with mtel.scope(product_id="P42", user_id="U7"):
             assert client.get(base + "/local", timeout=5).json() == "product_id=P42,user_id=U7"
+            headers = {"Baggage": b"user_id=;origin=app"}
+            response = client.get(base + "/local", headers=headers, timeout=5)
+            assert response.json() == "user_id=;origin=app,product_id=P42"
             assert client.get(base + "/next", timeout=5).json() is None
         assert client.get(base + "/local", timeout=5).json() is None
 
@@ -729,7 +733,7 @@ def test_buffered_events_keep_their_original_trace_and_observation_time():
         "trace_id": "own",
         "span_id": "own",
     }
-    mtel.init("comments", sink=captured.append)
+    mtel.init("comments", sink=otel.TraceIdSink(captured.append))
     before = time.time_ns()
     with mtel.scope(**local), capture_logger("comments.delay", mtel.LoggingHandler()) as logger:
         with use_span(NonRecordingSpan(original)):
@@ -1178,7 +1182,7 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
             record = log_record.log_record
             assert record.attributes is not None
             assert record.attributes["source.service"] == "comments"
-            assert record.attributes["source.environment"] == "prod"
+            assert record.attributes["source.environment"] == "staging"
             deliveries.append(record.event_name)
             logger.warning("exporting")
 
@@ -1195,12 +1199,13 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
     )
     provider.add_log_record_processor(Processor())
     try:
-        mtel.init(
+        app = mtel.init(
             "comments",
-            environment="prod",
+            environment="staging",
             sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider)),
         )
         mtel.event("comment.posted")
+        app.flush()
         assert deliveries == ["comment.posted"]
         assert [event["name"] for event in records] == ["comment.posted"]
         assert provider.force_flush()
@@ -1208,3 +1213,56 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
         provider.shutdown()
         logger.removeHandler(handler)
     assert deliveries == ["comment.posted", "flushed", "closed"]
+
+
+def test_requests_matches_explicit_and_implicit_default_ports():
+    def respond(request, **kwargs):
+        response = requests.Response()
+        response.url = request.url
+        response.request = request
+        response.status_code = 200
+        response._content = request.headers.get("baggage", "").encode()
+        return response
+
+    for scheme, port in (("https", 443), ("http", 80)):
+        base = f"{scheme}://files.test"
+        explicit = f"{base}:{port}"
+        for origin in (base, explicit):
+            with requests.Session() as session, mtel.scope(file_id="F42"):
+                session.mount(f"{scheme}://", Mock(send=respond))
+                mount_requests(session, origin)
+                assert session.get(base).content == b"file_id=F42"
+                assert session.get(explicit).content == b"file_id=F42"
+                assert session.get(base + ":8042").content == b""
+
+
+def test_logging_format_errors_report_once_without_record_details(monkeypatch, capfd):
+    class Broken:
+        def __str__(self):
+            raise AttributeError("missing field")
+
+    records = []
+    mtel.init("uploads", sink=records.append)
+    handler = mtel.LoggingHandler()
+    with capture_logger("uploads", handler) as logger, mtel.scope(file_id="F42"):
+        monkeypatch.setattr(logger, "propagate", False)
+        logger.error("private record %s", Broken())
+        logger.error("private record %s", Broken())
+        logger.info("stored")
+    message = capfd.readouterr().err
+    assert message.count("LoggingHandler could not capture") == 1
+    assert "private record" not in message and "missing field" not in message
+    assert [record["body"]["message"] for record in records] == ["stored"]
+    assert records[0]["context"] == {"file_id": "F42"}
+
+
+def test_replaying_plain_events_does_not_pick_up_the_exporters_span():
+    captured = []
+    with mtel.Emitter("comments", sink=captured.append) as app:
+        app.event("comment.posted")
+
+    unrelated = NonRecordingSpan(SpanContext(321, 71, False, TraceFlags(1)))
+    with collect_logs() as (records, sink), use_span(unrelated):
+        sink(captured[0])
+    assert len(records) == 1
+    assert not records[0].trace_id and not records[0].span_id

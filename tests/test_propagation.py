@@ -36,7 +36,7 @@ def test_trace_pair_is_scoped_to_the_request_and_output():
             (b"tracestate", f"vendor={post}".encode()),
             (
                 b"baggage",
-                f"post_id={post};origin=edge;flag,trace_id=bad,traceparent=fake,tracestate=fake".encode(),
+                f"post_id={post};origin=edge;flag".encode(),
             ),
         ]
         await ASGI(app)({"type": "http", "headers": headers}, None, None)
@@ -56,6 +56,21 @@ def test_trace_pair_is_scoped_to_the_request_and_output():
         }
 
 
+def test_trace_fields_in_baggage_are_independent():
+    p = mtel.Propagation()
+    headers = {
+        "baggage": "spanId=app,trace_id=custom;flag,traceparent=local,tracestate=opaque",
+        "traceparent": PARENT,
+        "tracestate": "vendor=one",
+    }
+    events = []
+    emitter = mtel.Emitter("comments", sink=mtel.TraceIdSink(events.append))
+    with p.receive(headers):
+        emitter.event("comment.posted")
+        assert p.inject_headers() == headers
+        assert events[0]["context"]["trace_id"] == "custom"
+
+
 def test_invalid_and_existing_headers():
     p = mtel.Propagation()
     for header in [PARENT + "-extra", PARENT.replace(PARENT[3:35], "0" * 32), ""]:
@@ -64,7 +79,6 @@ def test_invalid_and_existing_headers():
     with p.receive([("traceparent", PARENT), ("tracestate", "v=1,v=2")]):
         assert p.inject_headers() == {"traceparent": PARENT}
         assert p.inject_headers([("Traceparent", "existing")]) == {}
-        assert mtel.Propagation(trace_context=False).inject_headers() == {}
 
 
 def test_future_trace_version_and_vendor_state():
@@ -97,18 +111,29 @@ def test_combined_header_limits_and_bad_encoding():
         assert p.inject_headers()["tracestate"] == state
 
 
-def test_trace_opt_out_keeps_baggage_in_both_directions():
-    trace = mtel.Propagation()
-    baggage = mtel.Propagation(trace_context=False)
-    headers = [("traceparent", PARENT), ("tracestate", "a=one"), ("baggage", "a=1,b=2")]
-    with baggage.receive(headers):
-        assert trace.inject_headers() == {"baggage": "a=1,b=2"}
-    with trace.receive(headers):
-        assert baggage.inject_headers() == {"baggage": "a=1,b=2"}
+def test_baggage_merges_into_a_single_outgoing_header():
+    p = mtel.Propagation()
+    existing = [("baggage", "tenant=;origin=edge"), ("Baggage", "team=a")]
+    assert p.inject_headers(existing) == {"baggage": "tenant=;origin=edge,team=a"}
+    request = httpx.Request("GET", "http://internal/next", headers=existing)
+    httpx_hooks()["request"][0](request)
+    assert request.headers.get_list("baggage") == ["tenant=;origin=edge,team=a"]
+    with mtel.scope(tenant="local", user="U7"):
+        merged = p.inject_headers(existing)
+        assert merged == {"baggage": "tenant=;origin=edge,team=a,user=U7"}
+        assert p.inject_headers(merged) == {}
+
+
+def test_byte_headers_preserve_existing_members_and_opaque_values():
+    p = mtel.Propagation()
+    with p.receive({"baggage": b"user_id=U7", "traceparent": PARENT.encode("ascii")}):
+        assert mtel.context() == {"user_id": "U7"}
+        assert p.inject_headers({"Baggage": b"user_id=;own", "Traceparent": b""}) == {}
+        assert p.inject_headers({"Baggage": b"opaque=\xff"}) == {"traceparent": PARENT}
 
 
 def test_baggage_properties_follow_inherited_fields_only():
-    p = mtel.Propagation(trace_context=False)
+    p = mtel.Propagation()
     header = "post_id=P42;origin=edge;flag;tag=a%3Bb;tag=,user_id=U7;vendor=a=b"
     fields = {"post_id": "P42", "user_id": "U7"}
     rows = []
@@ -152,3 +177,73 @@ def test_headers_round_trip_between_emitters():
         app.event("file.indexed")
     assert records[0]["context"] == {"file_id": "F=42"}
     assert not mtel.context()
+
+
+def test_forwarding_is_independent_of_active_spans():
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
+
+    from monotelemetry import opentelemetry as otel
+
+    plain, remote, active, first, second = [], [], [], [], []
+    app = mtel.Emitter(
+        sink=mtel.MultiSink(
+            plain.append,
+            mtel.TraceIdSink(remote.append),
+            otel.TraceIdSink(active.append),
+            mtel.TraceIdSink(otel.TraceIdSink(first.append)),
+            otel.TraceIdSink(mtel.TraceIdSink(second.append)),
+        )
+    )
+    wire = mtel.Propagation()
+    headers = {"traceparent": PARENT, "tracestate": "vendor=1", "baggage": "post_id=P42"}
+    span = SpanContext(123, 17, False, TraceFlags(1))
+    with wire.receive(headers), use_span(NonRecordingSpan(span)):
+        app.event("comment.posted")
+        assert wire.inject_headers() == headers
+        assert wire.inject_headers({"Traceparent": "owned"}) == {"baggage": "post_id=P42"}
+        with mtel.scope(trace_id=""):
+            app.event("comment.edited")
+    with use_span(NonRecordingSpan(span)):
+        app.event("job.started")
+    assert plain[0]["context"] == {"post_id": "P42"}
+    assert not hasattr(plain[0]["source"], "trace")
+    assert remote[0]["context"]["trace_id"] == first[0]["context"]["trace_id"] == PARENT[3:35]
+    assert (
+        active[0]["context"]["trace_id"]
+        == second[0]["context"]["trace_id"]
+        == f"{span.trace_id:032x}"
+    )
+    for rows in (plain, remote, active, first, second):
+        assert rows[1]["context"]["trace_id"] == ""
+    assert remote[2]["context"] == {}
+    assert first[2]["context"] == {"trace_id": f"{span.trace_id:032x}"}
+    extra = mtel.add_context(plain[0], "job", "J1")
+    assert mtel.add_context(extra, "job", "J2")["context"]["job"] == "J1"
+    assert "job" not in plain[0]["context"]
+
+
+def test_events_and_propagation_do_not_load_opentelemetry():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import monotelemetry as mtel
+
+events = []
+app = mtel.Emitter(sink=mtel.TraceIdSink(events.append))
+wire = mtel.Propagation()
+with wire.receive({"baggage": "post_id=P42"}):
+    app.event("comment.posted")
+    assert wire.inject_headers() == {"baggage": "post_id=P42"}
+assert events[0]["context"] == {"post_id": "P42"}
+assert "opentelemetry.trace" not in sys.modules
+assert "opentelemetry.context" not in sys.modules
+""",
+        ],
+        check=True,
+    )

@@ -4,7 +4,7 @@ import sys
 import threading
 from typing import Any
 
-from ._core import Event
+from ._core import Event, _warn
 from .logging import _LogBody
 
 _lock = threading.Lock()
@@ -21,6 +21,7 @@ def _field(key: str, value: Any) -> str:
             value, ensure_ascii=False, default=str, allow_nan=False, separators=(",", ":")
         )
     except (ValueError, TypeError, RecursionError):
+        _warn("TerminalSink could not serialize a field, using null")
         text = "null"
     return f"{_label(key)}={text}"
 

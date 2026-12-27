@@ -1,11 +1,12 @@
 from opentelemetry.sdk.trace import SpanProcessor
 
-from .._core import _activate, _current_emitter, _emit, _Source, _suppressed, context
+from .._core import _activate, _current_emitter, context
+from ._context import _capture, _CapturedSource, _suppressed
 
 
 def _source(span, attributes, *, event=False):
     scope = span.instrumentation_scope
-    source = _Source()
+    source = _CapturedSource()
     source.span_event = event
     source.dropped_attributes = getattr(span, "dropped_attributes", 0)
     if scope:
@@ -68,12 +69,12 @@ class SpanEventProcessor(SpanProcessor):
             return
         emitter, fields, initial, origin, start = captured
         with _activate(fields):
-            _emit(emitter, "span.started", initial, origin, start, span=identity)
+            _capture(emitter, "span.started", initial, origin, start, span=identity)
             for item in span.events:
                 attrs = dict(item.attributes or {})
                 source = _source(span, attrs, event=True)
                 source.dropped_attributes = getattr(item, "dropped_attributes", 0)
-                _emit(emitter, item.name, attrs, source, item.timestamp, span=identity)
+                _capture(emitter, item.name, attrs, source, item.timestamp, span=identity)
             body = _body(span, identity)
             body["status"] = span.status.status_code.name.lower()
             if span.status.description:
@@ -98,7 +99,7 @@ class SpanEventProcessor(SpanProcessor):
                         entry["dropped_attributes_count"] = count
                     links.append(entry)
                 body["links"] = links
-            _emit(
+            _capture(
                 emitter,
                 "span.ended",
                 body,

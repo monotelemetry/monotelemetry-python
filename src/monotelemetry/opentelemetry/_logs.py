@@ -19,6 +19,7 @@ from opentelemetry.util.types import AnyValue
 
 from .._core import Event, _Source, _warn
 from ..logging import _LogBody
+from ._context import _CapturedSource, _trace
 
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.logs import LogRecord, SeverityNumber
@@ -77,7 +78,7 @@ def _positive_int(value: object) -> int | None:
 def _resource(source, remaining):
     schema = ""
     resource = {}
-    if isinstance(source, _Source) and source.resource:
+    if isinstance(source, _CapturedSource) and source.resource:
         schema, attributes = source.resource
         resource.update(attributes)
     for key, mapped in _RESOURCE_KEYS.items():
@@ -101,7 +102,7 @@ def _resource(source, remaining):
 
 def _encode(event: Event, resource: Resource | None):
     source = event["source"]
-    origin = source if isinstance(source, _Source) else None
+    origin = source if isinstance(source, _CapturedSource) else None
     original = event["body"]
     body = original.copy()
     local = source.copy()
@@ -203,9 +204,9 @@ def _encode(event: Event, resource: Resource | None):
     whole, _, fraction = instant[:-6].partition(".")
     timestamp = datetime.fromisoformat(whole + instant[-6:])
     context = _NO_SPAN
-    if origin is not None and origin.trace:
-        trace_id, span_id, flags = origin.trace
-        if origin.span_event is False and body.get("trace_flags") == flags:
+    if identity := _trace(source):
+        trace_id, span_id, flags = identity
+        if origin is not None and origin.span_event is False and body.get("trace_flags") == flags:
             del body["trace_flags"]
         span = NonRecordingSpan(SpanContext(trace_id, span_id, False, TraceFlags(flags)))
         context = set_span_in_context(span, Context())
@@ -219,7 +220,7 @@ def _encode(event: Event, resource: Resource | None):
     record = LogRecord(
         context=context,
         timestamp=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
-        observed_timestamp=origin.observed_ns if origin is not None else None,
+        observed_timestamp=source.observed_ns if isinstance(source, _Source) else None,
         event_name=event["name"],
         severity_number=severity,
         severity_text=text,

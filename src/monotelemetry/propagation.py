@@ -1,15 +1,15 @@
 import re
-from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from typing import cast
 from urllib.parse import quote, unquote
 
-from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper
-from ._otel import _current_span, _Source
+from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper, add_context
 
-_Headers = Mapping[str, str] | Iterable[tuple[str, str]]
-_RESERVED = {"trace_id", "span_id", "trace_flags", "traceId", "spanId", "traceFlags"}
+__all__ = ["Propagation", "TraceIdSink"]
+
+_Headers = Mapping[str, str | bytes] | Iterable[tuple[str, str | bytes]]
 _VALID_KEY = re.compile(r"[a-zA-Z0-9!#$%&'*+.^_`|~-]+")
 _INVALID_VALUE = re.compile(r'[^\x21-\x7e]|["\\,;]|%(?![a-fA-F0-9]{2})')
 _PARENT = re.compile(r"[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(?:-[!-~]+)?")
@@ -19,18 +19,10 @@ _STATE_KEY = re.compile(
 _REMOTE: ContextVar[tuple[str, str] | None] = ContextVar("monotelemetry.remote", default=None)
 
 
-def _header_items(headers: _Headers) -> Iterable[tuple[str, str]]:
+def _header_items(headers: _Headers) -> Iterable[tuple[str, str | bytes]]:
     if isinstance(headers, Mapping):
-        return cast(Mapping[str, str], headers).items()
+        return cast(Mapping[str, str | bytes], headers).items()
     return headers
-
-
-def _valid_key(key: str) -> bool:
-    return bool(
-        _VALID_KEY.fullmatch(key)
-        and key not in _RESERVED
-        and key.lower() not in ("traceparent", "tracestate")
-    )
 
 
 def _properties(parts: list[str]) -> str | None:
@@ -63,21 +55,26 @@ def _valid_state(state: str) -> bool:
 
 
 @contextmanager
-def _bind(bindings: _Bindings, remote: tuple[str, str] | None):
+def _bind(bindings: _Bindings, remote: tuple[str, str] | None) -> Iterator[None]:
+    local = _bindings()
+    metadata = {k: v for k, v in bindings.metadata.items() if k not in local.values}
+    metadata.update(local.metadata)
     token = _REMOTE.set(remote)
     try:
-        with _activate(*bindings):
+        with _activate({**bindings.values, **local.values}, metadata):
             yield
     finally:
         _REMOTE.reset(token)
 
 
-class Propagation:
-    def __init__(self, *, trace_context: bool = True):
-        if not isinstance(trace_context, bool):
-            raise TypeError("trace_context must be a bool")
-        self._trace = trace_context
+class TraceIdSink(_Wrapper):
+    def _deliver(self, sink: Sink, event: Event) -> None:
+        if remote := _REMOTE.get():
+            event = add_context(event, "trace_id", remote[0][3:35])
+        sink(event)
 
+
+class Propagation:
     @staticmethod
     def _baggage(existing: str) -> str:
         values, properties = _bindings()
@@ -89,7 +86,7 @@ class Propagation:
         additional = []
         for key in sorted(values.keys() - used):
             value = values[key]
-            if not _valid_key(key) or len(value) > 8192:
+            if not _VALID_KEY.fullmatch(key) or len(value) > 8192:
                 continue
             try:
                 member = f"{key}={quote(value, safe='')}" + properties.get(key, "")
@@ -121,7 +118,7 @@ class Propagation:
                 key, sep, value = pair.partition("=")
                 key = key.strip(" \t")
                 value = value.strip(" \t")
-                if not sep or not _valid_key(key) or _INVALID_VALUE.search(value):
+                if not sep or not _VALID_KEY.fullmatch(key) or _INVALID_VALUE.search(value):
                     continue
                 suffix = _properties(parts)
                 if suffix is None:
@@ -133,26 +130,24 @@ class Propagation:
                     properties.pop(key, None)
         return _Bindings(fields, properties)
 
-    def _incoming(self, headers: Iterable[tuple[str, str | bytes]]):
+    def _incoming(
+        self, headers: Iterable[tuple[str, str | bytes]]
+    ) -> tuple[_Bindings, tuple[str, str] | None]:
         baggage, parents, states = [], [], []
         for key, value in headers:
-            if not isinstance(value, str):
-                continue
             key = key.lower()
+            if isinstance(value, bytes):
+                if key not in ("baggage", "traceparent", "tracestate") or not value.isascii():
+                    continue
+                value = value.decode("ascii")
             if key == "baggage":
                 baggage.append(value)
             elif key == "traceparent":
                 parents.append(value.strip(" \t"))
             elif key == "tracestate":
                 states.append(value)
-        values, properties = self._decode(baggage)
-        local = _bindings()
-        for key in local.values:
-            properties.pop(key, None)
-        values.update(local.values)
-        properties.update(local.metadata)
-        fields = _Bindings(values, properties)
-        if not self._trace or len(parents) != 1:
+        fields = self._decode(baggage)
+        if len(parents) != 1:
             return fields, None
         parent = parents[0]
         if (
@@ -168,47 +163,33 @@ class Propagation:
         state = ",".join(states)
         return fields, (parent, state if _valid_state(state) else "")
 
-    def receive(self, headers: _Headers):
+    def receive(self, headers: _Headers) -> AbstractContextManager[None]:
         return _bind(*self._incoming(_header_items(headers)))
 
     def inject_headers(self, headers: _Headers = ()) -> dict[str, str]:
-        baggage = []
+        baggage: list[str] | None = []
         has_trace = False
         for key, value in _header_items(headers):
-            if key.lower() == "baggage" and isinstance(value, str):
-                baggage.append(value)
-            if key.lower() in ("traceparent", "tracestate"):
+            key = key.lower()
+            if key in ("traceparent", "tracestate"):
                 has_trace = True
-        existing = ",".join(baggage)
-        value = self._baggage(existing)
-        result = {"baggage": value} if value != existing else {}
+            elif key == "baggage" and baggage is not None:
+                if isinstance(value, bytes):
+                    if not value.isascii():
+                        baggage = None
+                        continue
+                    value = value.decode("ascii")
+                baggage.append(value)
+        result = {}
+        if baggage is not None:
+            existing = ",".join(baggage)
+            value = self._baggage(existing)
+            if value != existing or len(baggage) > 1:
+                result["baggage"] = value
         remote = _REMOTE.get()
-        if self._trace and remote and not has_trace:
-            active = _current_span()
-            if not active or not active.is_valid:
-                parent, state = remote
-                result["traceparent"] = parent
-                if state:
-                    result["tracestate"] = state
+        if remote and not has_trace:
+            parent, state = remote
+            result["traceparent"] = parent
+            if state:
+                result["tracestate"] = state
         return result
-
-
-class TraceIdSink(_Wrapper):
-    def _deliver(self, sink: Sink, event: Event) -> None:
-        fields = event["context"]
-        if "trace_id" not in fields:
-            source = event["source"]
-            if isinstance(source, _Source) and source.trace:
-                trace_id = f"{source.trace[0]:032x}"
-            elif remote := _REMOTE.get():
-                trace_id = remote[0][3:35]
-            else:
-                return sink(event)
-            event = Event(
-                time=event["time"],
-                name=event["name"],
-                body=event["body"],
-                source=event["source"],
-                context={**fields, "trace_id": trace_id},
-            )
-        sink(event)

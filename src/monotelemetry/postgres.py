@@ -1,18 +1,28 @@
 from contextlib import nullcontext
 
 from psycopg import Connection, sql
+from psycopg.errors import DeadlockDetected, SerializationFailure
 from psycopg_pool import ConnectionPool
 
-from ._database import BatchSink, json_array, validate_table
+from ._database import (
+    DEFAULT_BUFFER_BYTES,
+    DEFAULT_QUEUE_SIZE,
+    BatchSink,
+    json_array,
+    validate_table,
+)
 
 
 class PostgresSink(BatchSink):
+    _retryable = (DeadlockDetected, SerializationFailure)
+
     def __init__(
         self,
         connection: Connection | ConnectionPool,
         table: str = "events",
         *,
-        max_queue_size: int = 2048,
+        max_queue_size: int = DEFAULT_QUEUE_SIZE,
+        max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
         parts = validate_table(table, max_parts=2).split(".")
         if any(len(part) > 63 for part in parts):
@@ -23,10 +33,12 @@ class PostgresSink(BatchSink):
             SELECT * FROM jsonb_to_recordset(%s::jsonb) AS e(
                 time timestamptz, name text, body jsonb, source jsonb, context jsonb)
         """).format(sql.Identifier(*parts))
-        super().__init__(max_queue_size=max_queue_size)
+        super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
 
-    def _accepts(self, row: str) -> bool:
-        return r"\u0000" not in row or r"\u0000" not in row.replace("\\\\", "")
+    def _validate(self, row: str) -> str | None:
+        if r"\u0000" in row and r"\u0000" in row.replace("\\\\", ""):
+            return "NUL in JSON string"
+        return None
 
     def _write(self, rows: list[str]) -> None:
         connection = self._connection

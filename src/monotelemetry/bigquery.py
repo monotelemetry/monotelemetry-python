@@ -4,18 +4,25 @@ import re
 from google.api_core.retry import Retry
 from google.cloud.bigquery import Client
 
-from ._database import BatchSink
+from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink
 
 _NO_RETRY = Retry(predicate=lambda _: False)
 
 
 class BigQuerySink(BatchSink):
-    def __init__(self, client: Client, table: str, *, max_queue_size: int = 2048):
+    def __init__(
+        self,
+        client: Client,
+        table: str,
+        *,
+        max_queue_size: int = DEFAULT_QUEUE_SIZE,
+        max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
+    ):
         if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", table):
             raise ValueError("Expected project.dataset.table")
         self._client = client
         self._table = table
-        super().__init__(max_queue_size=max_queue_size)
+        super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
 
     def _write(self, rows: list[str]) -> None:
         batch = []

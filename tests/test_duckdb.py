@@ -10,6 +10,7 @@ import pytest
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
 
 import monotelemetry as mtel
+from monotelemetry import opentelemetry as otel
 from monotelemetry.duckdb import DuckDBSink
 
 SCHEMA = files(mtel).joinpath("schemas/duckdb/schema.sql").read_text(encoding="utf-8")
@@ -33,7 +34,7 @@ def test_active_trace_survives_database_delivery():
     span = NonRecordingSpan(SpanContext(42, 7, False, TraceFlags(1)))
     with duckdb.connect() as db:
         db.execute(SCHEMA)
-        with mtel.init("comments", sink=mtel.TraceIdSink(DuckDBSink(db))):
+        with mtel.init("comments", sink=otel.TraceIdSink(DuckDBSink(db))):
             with use_span(span):
                 mtel.event("comment.posted")
                 with mtel.scope(trace_id="own"):
@@ -166,7 +167,7 @@ def test_invalid_events_report_a_reason_without_body_data(capfd, caplog, monkeyp
         monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
         app.event("comment.posted", value=float("nan"), text="private data")
         message = capfd.readouterr().err
-        assert "invalid or oversized" in message and "private data" not in message
+        assert "JSON encoding failed" in message and "private data" not in message
         app.flush()
         assert not caplog.records
         app.event("comment.posted", value=1)

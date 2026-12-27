@@ -35,7 +35,7 @@ def test_postgres_batch(capfd):
             emitter.event("index.raw", files=["a\0b"])
             emitter.event("index.finished", text=r"\u0000")
             emitter.flush()
-            assert "invalid or oversized" in capfd.readouterr().err
+            assert "NUL in JSON string" in capfd.readouterr().err
             emitter.flush()
         assert db.execute(
             "SELECT name, body FROM events WHERE name LIKE 'index.%' ORDER BY name"

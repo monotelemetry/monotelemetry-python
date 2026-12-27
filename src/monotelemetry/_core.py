@@ -13,7 +13,9 @@ from types import FunctionType, MethodType, TracebackType
 from typing import Any, NamedTuple, TypedDict
 from weakref import WeakSet
 
-from ._otel import _Source, attach_span, instrumentation_suppressed
+
+class _Source(dict[str, Any]):
+    observed_ns: int
 
 
 class Event(TypedDict):
@@ -24,6 +26,15 @@ class Event(TypedDict):
     context: dict[str, str]
 
 
+def add_context(event: Event, key: str, value: str) -> Event:
+    fields = event["context"]
+    if key in fields:
+        return event
+    if not isinstance(key, str) or not isinstance(value, str):
+        raise TypeError("Context keys and values must be strings")
+    return {**event, "context": {**fields, key: value}}
+
+
 class _Bindings(NamedTuple):
     values: dict[str, str]
     metadata: dict[str, str]
@@ -32,10 +43,6 @@ class _Bindings(NamedTuple):
 _active: ContextVar[_Bindings] = ContextVar("monotelemetry.context")
 _delivering: ContextVar[bool] = ContextVar("monotelemetry.delivering", default=False)
 _init_lock = threading.RLock()
-
-
-def _suppressed() -> bool:
-    return bool(_delivering.get()) or instrumentation_suppressed()
 
 
 Sink = Callable[[Event], None]
@@ -56,7 +63,7 @@ _recent: dict[str, float] = {}
 _warn_lock = threading.Lock()
 
 
-def _warn(message: str) -> None:
+def _warn(message: str, batch_size: int | None = None) -> None:
     with _warn_lock:
         now = monotonic()
         if now < _recent.get(message, 0):
@@ -64,14 +71,17 @@ def _warn(message: str) -> None:
         if len(_recent) >= 64:
             del _recent[next(iter(_recent))]
         _recent[message] = now + 60
+    if batch_size is not None:
+        message += f" [batch size: {batch_size}]"
     with suppress(OSError):
         os.write(2, f"MonoTelemetry: {message}\n".encode("utf-8", "replace"))
 
 
 class _Isolate:
-    def __init__(self, output: object, action: str):
+    def __init__(self, output: object, action: str, *, batch_size: int | None = None):
         self.output = output
         self.action = action
+        self.batch_size = batch_size
 
     def __enter__(self):
         self.token = _delivering.set(True)
@@ -87,7 +97,10 @@ class _Isolate:
             reason = type(exc).__name__
             with suppress(Exception):
                 status = getattr(exc, "http_status", None)
-                if isinstance(status, int) and 400 <= status < 600:
+                sqlstate = getattr(exc, "sqlstate", None)
+                if self.batch_size and sqlstate in ("40001", "40P01"):
+                    reason += f" after retries, SQLSTATE {sqlstate}"
+                elif isinstance(status, int) and 400 <= status < 600:
                     reason = f"HTTP {status}"
                 elif reason in ("UndefinedTable", "CatalogException") and "does not exist" in str(
                     exc
@@ -97,7 +110,7 @@ class _Isolate:
                     reason = "write timed out"
                 elif isinstance(exc, ConnectionRefusedError):
                     reason = "connection refused"
-            _warn(f"{name} {self.action} ({reason})")
+            _warn(f"{name} {self.action} ({reason})", self.batch_size)
             return True
         finally:
             _delivering.reset(self.token)
@@ -214,7 +227,7 @@ class FilterSink(_Wrapper):
             sink(event)
 
 
-class Emitter(AbstractContextManager):
+class Emitter(AbstractContextManager["Emitter"]):
     def __init__(self, /, service: str | None = None, *, sink: Sink, **source: Any):
         if not callable(sink):
             raise TypeError("sink must be callable")
@@ -302,7 +315,7 @@ def _activate(
         _active.reset(token)
 
 
-def scope(**fields: str):
+def scope(**fields: str) -> AbstractContextManager[None]:
     if any(not isinstance(value, str) for value in fields.values()):
         raise TypeError("Context values must be strings")
     return _activate(fields, inherit=True)
@@ -333,7 +346,7 @@ def _emit(
     source: dict[str, Any] | None = None,
     timestamp_ns: int | None = None,
     *,
-    span=None,
+    fields: dict[str, str] | None = None,
 ) -> None:
     if _delivering.get():
         return
@@ -362,7 +375,7 @@ def _emit(
         )
         instant = datetime.fromtimestamp(seconds, timezone.utc)
         timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
-        fields = context()
-        attach_span(origin, fields, span)
+        if fields is None:
+            fields = context()
         record = Event(time=timestamp, name=name, body=body, source=origin, context=fields)
         target(record)

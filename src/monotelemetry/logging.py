@@ -1,8 +1,7 @@
 import logging
 import os
 
-from ._core import _current_emitter, _emit, _exception, _suppressed
-from ._otel import _current_span
+from ._core import _current_emitter, _exception, _warn
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
@@ -16,6 +15,8 @@ class _LogBody(dict):
 
 class LoggingHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
+        from .opentelemetry._context import _capture, _CapturedSource, _current_span, _suppressed
+
         emitter = _current_emitter()
         if emitter is None or _suppressed():
             return
@@ -42,11 +43,13 @@ class LoggingHandler(logging.Handler):
                 del body["event_name"]
             else:
                 name = "log"
-            source = {
-                "component": record.name,
-                "code_location": f"{os.path.basename(record.pathname)}:{record.lineno}",
-            }
-            _emit(
+            source = _CapturedSource(
+                {
+                    "component": record.name,
+                    "code_location": f"{os.path.basename(record.pathname)}:{record.lineno}",
+                }
+            )
+            _capture(
                 emitter,
                 name,
                 body,
@@ -54,5 +57,5 @@ class LoggingHandler(logging.Handler):
                 int(record.created * 1_000_000_000),
                 span=_current_span(),
             )
-        except (LookupError, OSError, OverflowError, RuntimeError, TypeError, ValueError):
-            self.handleError(record)
+        except Exception:
+            _warn("LoggingHandler could not capture a log record")

@@ -109,7 +109,7 @@ class _Client:
         metadata = details.metadata or ()
         added = self.propagation.inject_headers(metadata)
         if added:
-            items = [(k, v) for k, v in metadata if k not in added]
+            items = [(k, v) for k, v in metadata if k.lower() not in added]
             items.extend(added.items())
             if isinstance(details, grpc.aio.ClientCallDetails):
                 details = grpc.aio.ClientCallDetails(
@@ -164,5 +164,7 @@ class _StreamStream(_Client, grpc.aio.StreamStreamClientInterceptor):
         return await self._call(continuation, client_call_details, request_iterator)
 
 
-def aio_client_interceptors(propagation: Propagation | None = None):
+def aio_client_interceptors(
+    propagation: Propagation | None = None,
+) -> list[grpc.aio.ClientInterceptor]:
     return [cls(propagation) for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)]

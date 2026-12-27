@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 from .propagation import Propagation
@@ -41,7 +42,7 @@ class WSGI:
 
 def httpx_hooks(
     propagation: Propagation | None = None, *, asynchronous: bool = False, origin: str | None = None
-):
+) -> dict[str, list[Callable[..., Awaitable[None] | None]]]:
     from httpx import URL
 
     propagation = propagation or Propagation()
@@ -68,7 +69,7 @@ def httpx_hooks(
                     request.headers.pop(key, None)
                 else:
                     request.headers[key] = before
-        added = propagation.inject_headers(request.headers.items())
+        added = propagation.inject_headers(request.headers.multi_items())
         request.extensions["monotelemetry.injected"] = {
             key: (request.headers.get(key), value) for key, value in added.items()
         }
@@ -85,8 +86,10 @@ def mount_requests(session, origin: str, propagation: Propagation | None = None)
     target = urlsplit(origin)
     if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
         raise ValueError("Expected an HTTP origin")
-    prefix = f"{target.scheme}://{target.netloc}/"
-    adapter = session.get_adapter(prefix)
+    default = 443 if target.scheme == "https" else 80
+    host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+    base = f"{target.scheme}://{host}"
+    ports = (None, default) if target.port in (None, default) else (target.port,)
 
     rebuild = session.rebuild_auth
 
@@ -111,16 +114,21 @@ def mount_requests(session, origin: str, propagation: Propagation | None = None)
     session.rebuild_auth = redirect
 
     class Adapter:
+        def __init__(self, adapter):
+            self.adapter = adapter
+
         def send(self, request, **options):
             if getattr(request, "_mtel_cross_origin", False):
-                return adapter.send(request, **options)
+                return self.adapter.send(request, **options)
             added = propagation.inject_headers(request.headers.items())
             if added:
                 request = request.copy()
                 request.headers.update(added)
-            return adapter.send(request, **options)
+            return self.adapter.send(request, **options)
 
         def close(self):
-            adapter.close()
+            self.adapter.close()
 
-    session.mount(prefix, Adapter())
+    for port in ports:
+        prefix = f"{base}/" if port is None else f"{base}:{port}/"
+        session.mount(prefix, Adapter(session.get_adapter(prefix)))

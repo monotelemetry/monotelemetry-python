@@ -87,7 +87,7 @@ def test_delivery_report_includes_rejection_and_write_timeout_once(capfd, caplog
         app.event("comment.posted")
         app.flush()
         message = capfd.readouterr().err
-        assert "invalid or oversized" in message
+        assert "JSON encoding failed" in message
         assert "write timed out" in message
         assert "private address" not in message
         assert not caplog.records

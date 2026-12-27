@@ -1,8 +1,11 @@
+from typing import TYPE_CHECKING
+
 from ._core import (
     Emitter,
     Event,
     FilterSink,
     MultiSink,
+    add_context,
     context,
     event,
     init,
@@ -10,7 +13,18 @@ from ._core import (
 )
 from ._terminal import TerminalSink
 from .logging import LoggingHandler
-from .propagation import Propagation, TraceIdSink
+
+if TYPE_CHECKING:
+    from .propagation import Propagation, TraceIdSink
+
+
+def __getattr__(name: str):
+    if name in ("Propagation", "TraceIdSink"):
+        from . import propagation
+
+        return getattr(propagation, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "Emitter",
@@ -21,6 +35,7 @@ __all__ = [
     "Propagation",
     "TerminalSink",
     "TraceIdSink",
+    "add_context",
     "context",
     "event",
     "init",

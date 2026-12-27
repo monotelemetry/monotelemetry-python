@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import grpc
+import pytest
 
 import monotelemetry as mtel
 from monotelemetry.grpc import (
@@ -244,3 +245,60 @@ def test_async_grpc_done_callbacks_keep_their_registration_scope():
     ]
     assert all(row["body"]["same_call"] for row in records)
     assert mtel.context() == {}
+
+
+@pytest.mark.parametrize("local_first", [True, False])
+def test_local_interceptor_wins_for_overlapping_calls_in_either_order(local_first):
+    class Local(grpc.ServerInterceptor):
+        def intercept_service(self, continuation, details):
+            handler = continuation(details)
+
+            def run(request, context):
+                with mtel.scope(project_id="local", worker_id=request.decode()):
+                    return handler.unary_unary(request, context)
+
+            return grpc.unary_unary_rpc_method_handler(run)
+
+    records = []
+    mtel.init("files", sink=records.append)
+    chain = [Local(), ServerInterceptor()] if local_first else [ServerInterceptor(), Local()]
+    started = Event()
+    resume = Event()
+
+    def upload(request, context):
+        if request == b"A":
+            started.set()
+            assert resume.wait(5)
+            mtel.event("file.rejected")
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "rejected")
+        mtel.event("file.uploaded")
+        return request
+
+    with ThreadPoolExecutor(2) as pool:
+        server = grpc.server(pool, interceptors=chain)
+        handlers = {"Upload": grpc.unary_unary_rpc_method_handler(upload)}
+        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler("Files", handlers),))
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                send = channel.unary_unary("/Files/Upload")
+                call = send.future(
+                    b"A", metadata=(("baggage", "project_id=remote,file_id=F1"),), timeout=10
+                )
+                assert started.wait(5)
+                assert (
+                    send(b"B", metadata=(("baggage", "project_id=remote,file_id=F2"),), timeout=5)
+                    == b"B"
+                )
+                resume.set()
+                assert call.code() == grpc.StatusCode.INVALID_ARGUMENT
+                assert send(b"C", timeout=5) == b"C"
+        finally:
+            resume.set()
+            server.stop(0).wait()
+    assert [(e["name"], e["context"]) for e in records] == [
+        ("file.uploaded", {"project_id": "local", "worker_id": "B", "file_id": "F2"}),
+        ("file.rejected", {"project_id": "local", "worker_id": "A", "file_id": "F1"}),
+        ("file.uploaded", {"project_id": "local", "worker_id": "C"}),
+    ]

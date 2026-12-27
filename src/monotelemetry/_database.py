@@ -4,11 +4,13 @@ import re
 from collections import deque
 from contextlib import suppress
 from threading import Condition, Thread
+from time import sleep
 
 from ._core import Event, _delivering, _Isolate, _warn
 
 _BATCH_SIZE = 256
-_BUFFER_BYTES = 8 * 1024 * 1024
+DEFAULT_QUEUE_SIZE = 8192
+DEFAULT_BUFFER_BYTES = 16 * 1024 * 1024
 
 
 def validate_table(table: str, max_parts: int = 3) -> str:
@@ -23,9 +25,19 @@ def json_array(rows: list[str]) -> str:
 
 
 class BatchSink:
-    def __init__(self, *, max_queue_size: int):
-        if max_queue_size < 1:
+    _retryable: tuple[type[Exception], ...] = ()
+
+    def __init__(
+        self,
+        *,
+        max_queue_size: int = DEFAULT_QUEUE_SIZE,
+        max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
+    ):
+        if type(max_queue_size) is not int or max_queue_size < 1:
             raise ValueError("max_queue_size must be positive")
+        if type(max_buffered_bytes) is not int or max_buffered_bytes < 1:
+            raise ValueError("max_buffered_bytes must be positive")
+        self._max_buffered_bytes = max_buffered_bytes
         self._condition = Condition()
         self._pending: deque[str] = deque(maxlen=max_queue_size)
         self._batch_size = min(max_queue_size, _BATCH_SIZE)
@@ -38,8 +50,8 @@ class BatchSink:
         self._worker.start()
         atexit.register(self._stop)
 
-    def _accepts(self, row: str) -> bool:
-        return True
+    def _validate(self, row: str) -> str | None:
+        return None
 
     def __call__(self, event: Event) -> None:
         row = None
@@ -52,26 +64,32 @@ class BatchSink:
                 "context": event["context"],
             }
             row = json.dumps(canonical, default=str, allow_nan=False, separators=(",", ":"))
-        if row is not None and (len(row) + 1 > _BUFFER_BYTES or not self._accepts(row)):
-            row = None
+        if row is None:
+            _warn(f"{type(self).__name__} dropped an event because JSON encoding failed")
+            return
+        size = len(row) + 1
+        if size > self._max_buffered_bytes:
+            _warn(f"{type(self).__name__} dropped an oversized event (byte limit)")
+            return
+        reason = self._validate(row)
+        if reason:
+            _warn(f"{type(self).__name__} dropped an invalid event ({reason})")
+            return
         with self._condition:
             if self._closed:
-                _warn(f"{type(self).__name__} dropped an event because the sink is closed")
+                reason = "the sink is closed"
+            elif len(self._pending) == self._pending.maxlen:
+                reason = "the queue is full (row limit)"
+            elif self._buffered + size > self._max_buffered_bytes:
+                reason = "the queue is full (byte limit)"
+            else:
+                self._pending.append(row)
+                self._buffered += size
+                self._submitted += 1
+                if len(self._pending) in (1, self._batch_size):
+                    self._condition.notify_all()
                 return
-            if row is None:
-                _warn(f"{type(self).__name__} dropped an invalid or oversized event")
-                return
-            if (
-                len(self._pending) == self._pending.maxlen
-                or self._buffered + len(row) + 1 > _BUFFER_BYTES
-            ):
-                _warn(f"{type(self).__name__} dropped an event because its queue is full")
-                return
-            self._pending.append(row)
-            self._buffered += len(row) + 1
-            self._submitted += 1
-            if len(self._pending) in (1, self._batch_size):
-                self._condition.notify_all()
+        _warn(f"{type(self).__name__} dropped an event because {reason}")
 
     def _write(self, rows: list[str]) -> None:
         raise NotImplementedError
@@ -93,11 +111,19 @@ class BatchSink:
                 )
                 count = min(self._batch_size, len(self._pending))
                 rows = [self._pending.popleft() for _ in range(count)]
-                self._buffered -= sum(len(row) + 1 for row in rows)
-            with _Isolate(self, "batch write failed"):
-                self._write(rows)
+            size = sum(len(row) + 1 for row in rows)
+            with _Isolate(self, "batch write failed", batch_size=count):
+                for delay in (0.05, 0.2, None):
+                    try:
+                        self._write(rows)
+                        break
+                    except self._retryable:
+                        if delay is None:
+                            raise
+                        sleep(delay)
             del rows
             with self._condition:
+                self._buffered -= size
                 self._finished += count
                 self._condition.notify_all()
 
@@ -105,10 +131,11 @@ class BatchSink:
         with self._condition:
             target = self._flush_to = self._submitted
             self._condition.notify_all()
-            if not self._condition.wait_for(
+            finished = self._condition.wait_for(
                 lambda: self._finished >= target, timeout=timeout_millis / 1000
-            ):
-                _warn(f"{type(self).__name__} timed out waiting for pending writes")
+            )
+        if not finished:
+            _warn(f"{type(self).__name__} timed out waiting for pending writes")
 
     def _stop(self) -> None:
         with self._condition:

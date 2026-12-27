@@ -1,14 +1,21 @@
 from clickhouse_connect.driver.client import Client
 
-from ._database import BatchSink, validate_table
+from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink, validate_table
 
 
 class ClickHouseSink(BatchSink):
-    def __init__(self, client: Client, table: str = "events", *, max_queue_size: int = 2048):
+    def __init__(
+        self,
+        client: Client,
+        table: str = "events",
+        *,
+        max_queue_size: int = DEFAULT_QUEUE_SIZE,
+        max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
+    ):
         self._client = client
         table = validate_table(table, max_parts=2)
         self._table = ".".join(f"`{part}`" for part in table.split("."))
-        super().__init__(max_queue_size=max_queue_size)
+        super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
 
     def _write(self, rows: list[str]) -> None:
         self._client.raw_insert(
