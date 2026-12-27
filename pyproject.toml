@@ -6,11 +6,14 @@ build-backend = "uv_build"
 name = "monotelemetry"
 version = "0.0.1"
 description = "Record domain events with scoped context in Python."
+readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 
 [project.urls]
+Homepage = "https://monotelemetry.io"
+Documentation = "https://monotelemetry.io/docs/sdk/python"
 Repository = "https://github.com/monotelemetry/monotelemetry-python"
 
 [project.optional-dependencies]
