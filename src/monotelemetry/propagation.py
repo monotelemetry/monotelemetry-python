@@ -76,25 +76,27 @@ class TraceIdSink(_Wrapper):
 
 class Propagation:
     @staticmethod
-    def _baggage(existing: str) -> str:
+    def _baggage(existing: str) -> str | None:
         values, properties = _bindings()
         size = len(existing.encode("utf-8", errors="replace"))
         if size >= 8192:
-            return existing
+            return None
         members = existing.split(",") if existing else []
         used = {member.partition("=")[0].strip() for member in members}
         additional = []
         for key in sorted(values.keys() - used):
             value = values[key]
-            if not _VALID_KEY.fullmatch(key) or len(value) > 8192:
+            if not _VALID_KEY.fullmatch(key):
                 continue
+            if len(members) + len(additional) >= 64 or size + len(key) + 1 + len(value) > 8192:
+                return None
             try:
                 member = f"{key}={quote(value, safe='')}" + properties.get(key, "")
             except UnicodeEncodeError:
                 continue
             length = len(member) + int(size > 0)
-            if size + length > 8192 or len(members) + len(additional) >= 64:
-                continue
+            if size + length > 8192:
+                return None
             additional.append(member)
             size += length
         return ",".join(([existing] if existing else []) + additional)
@@ -184,7 +186,7 @@ class Propagation:
         if baggage is not None:
             existing = ",".join(baggage)
             value = self._baggage(existing)
-            if value != existing or len(baggage) > 1:
+            if value is not None and (value != existing or len(baggage) > 1):
                 result["baggage"] = value
         remote = _REMOTE.get()
         if remote and not has_trace:

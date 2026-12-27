@@ -92,6 +92,25 @@ def test_future_trace_version_and_vendor_state():
             assert p.inject_headers() == {"traceparent": future}
 
 
+def test_injection_requires_room_for_all_missing_members():
+    p = mtel.Propagation()
+    members = [f"k{i}=x" for i in range(63)]
+    with p.receive({"traceparent": PARENT}), mtel.scope(a="1", b="="):
+        existing = [("baggage", ",".join(members[:-1])), ("baggage", members[-1])]
+        assert p.inject_headers(existing) == {"traceparent": PARENT}
+        members[0] = "a=;origin=edge"
+        full = p.inject_headers({"baggage": ",".join(members)})
+        assert full["baggage"] == ",".join(members) + ",b=%3D"
+        assert p.inject_headers(full) == {}
+
+        suffix = ",a=1,b=%3D"
+        prefix = "x=" + "z" * (8192 - 2 - len(suffix))
+        assert p.inject_headers({"baggage": prefix})["baggage"] == prefix + suffix
+        assert p.inject_headers({"baggage": prefix + "z"}) == {"traceparent": PARENT}
+        with mtel.scope(c="x" * 8193):
+            assert p.inject_headers() == {"traceparent": PARENT}
+
+
 def test_combined_header_limits_and_bad_encoding():
     p = mtel.Propagation()
     full = ",".join(f"k{i}=ok" for i in range(64))
