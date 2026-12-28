@@ -92,3 +92,20 @@ def test_json_sink_isolates_failures_and_recovers(capfd):
     assert stderr.count("JSONSink write failed") == 1
     assert stderr.count("JSON encoding failed") == 1
     assert "private" not in stderr
+
+
+def test_nonfinite_numbers_do_not_repeat_field_conversion():
+    class Label:
+        def __init__(self):
+            self.calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            return "ready"
+
+    output = StringIO()
+    label = Label()
+    with mtel.Emitter(sink=mtel.JSONSink(output)) as app:
+        app.event("measurement", label=label, value=float("nan"))
+    assert json.loads(output.getvalue())["body"] == {"label": "ready", "value": None}
+    assert label.calls == 1

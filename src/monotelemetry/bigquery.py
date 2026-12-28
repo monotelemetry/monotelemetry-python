@@ -6,6 +6,7 @@ import re
 from google.api_core.retry import Retry
 from google.cloud.bigquery import Client
 
+from ._core import _warn
 from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink
 
 _NO_RETRY = Retry(predicate=lambda _: False)
@@ -51,14 +52,16 @@ class BigQuerySink(BatchSink):
             }
             length = len(json.dumps(row)) + 128
             if length > 9_500_000:
-                raise ValueError("BigQuery row too large")
+                _warn("BigQuerySink dropped an oversized event (row limit)")
+                continue
             if size + length > 9_500_000:
                 self._insert(batch)
                 batch = []
                 size = 0
             batch.append(row)
             size += length
-        self._insert(batch)
+        if batch:
+            self._insert(batch)
 
     def _insert(self, batch: list[dict]) -> None:
         errors = self._client.insert_rows_json(self._table, batch, retry=_NO_RETRY, timeout=15)

@@ -18,13 +18,13 @@ def _finite(value: Any) -> Any:
 
 
 def _dumps(value: Any, *, ensure_ascii: bool = True) -> str:
-    encoder = json.JSONEncoder(
-        ensure_ascii=ensure_ascii, default=str, allow_nan=False, separators=(",", ":")
+    return json.dumps(
+        _finite(value),
+        ensure_ascii=ensure_ascii,
+        default=str,
+        allow_nan=False,
+        separators=(",", ":"),
     )
-    try:
-        return encoder.encode(value)
-    except ValueError:
-        return encoder.encode(_finite(value))
 
 
 def _encode_event(event: Event, sink: object) -> str | None:
