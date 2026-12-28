@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ._core import Event, _warn
+from ._json import _dumps
 
 _lock = threading.Lock()
 
@@ -16,9 +17,7 @@ def _label(value: str) -> str:
 
 def _field(key: str, value: Any, color: bool) -> str:
     try:
-        text = json.dumps(
-            value, ensure_ascii=False, default=str, allow_nan=False, separators=(",", ":")
-        )
+        text = _dumps(value, ensure_ascii=False)
     except (ValueError, TypeError, RecursionError):
         _warn("TerminalSink could not serialize a field, using null")
         text = "null"

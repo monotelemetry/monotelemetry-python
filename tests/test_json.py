@@ -52,6 +52,19 @@ def test_json_stdout_flushes_captured_logs_before_shutdown(monkeypatch, capsys):
     assert record["context"] == {"file_id": "F42"}
 
 
+def test_nonfinite_numbers_become_null_without_changing_other_fields(capfd):
+    output = StringIO()
+    sinks = mtel.MultiSink(mtel.JSONSink(output), mtel.TerminalSink(color=False))
+    samples = [1.5, {"score": float("inf")}, (float("-inf"), "NaN")]
+    with mtel.Emitter(sink=sinks, limit=float("nan")) as app:
+        app.event("measurement", samples=samples, ok=True)
+    event = json.loads(output.getvalue())
+    assert event["source"]["limit"] is None
+    assert event["body"] == {"samples": [1.5, {"score": None}, [None, "NaN"]], "ok": True}
+    assert samples[1]["score"] == float("inf")
+    assert 'samples=[1.5,{"score":null},[null,"NaN"]]' in capfd.readouterr().err
+
+
 def test_json_sink_isolates_failures_and_recovers(capfd):
     class Writer(StringIO):
         failures = 2
@@ -70,7 +83,7 @@ def test_json_sink_isolates_failures_and_recovers(capfd):
         app.scope(),
     ):
         for _ in range(2):
-            app.event("file.uploaded", size_bytes=float("nan"))
+            app.event("file.uploaded", details={("invalid",): 1})
             app.event("file.uploaded", label="private value")
         app.event("file.indexed")
     assert len(records) == 5

@@ -1,9 +1,30 @@
 import json
+import math
 import sys
 from threading import Lock
-from typing import TextIO
+from typing import Any, TextIO
 
 from ._core import Event, _Isolate, _warn
+
+
+def _finite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
+
+
+def _dumps(value: Any, *, ensure_ascii: bool = True) -> str:
+    encoder = json.JSONEncoder(
+        ensure_ascii=ensure_ascii, default=str, allow_nan=False, separators=(",", ":")
+    )
+    try:
+        return encoder.encode(value)
+    except ValueError:
+        return encoder.encode(_finite(value))
 
 
 def _encode_event(event: Event, sink: object) -> str | None:
@@ -15,7 +36,7 @@ def _encode_event(event: Event, sink: object) -> str | None:
             "source": event["source"],
             "context": event["context"],
         }
-        return json.dumps(record, default=str, allow_nan=False, separators=(",", ":"))
+        return _dumps(record)
     return None
 
 
