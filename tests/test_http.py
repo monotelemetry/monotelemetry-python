@@ -81,7 +81,7 @@ def serve(app):
             thread.join(timeout=5)
 
 
-def test_notifications_to_otlp(monkeypatch):
+def test_notifications_to_otlp(monkeypatch, init_emitter):
     batches = []
 
     class Collector(BaseHTTPRequestHandler):
@@ -124,7 +124,7 @@ def test_notifications_to_otlp(monkeypatch):
                 "OTEL_EXPORTER_OTLP_ENDPOINT", f"http://127.0.0.1:{server.server_port}"
             )
             with otlp_sink() as sink, serve(app) as base:
-                emitter = mtel.init("notifications", sink=sink, service_instance_id="worker-1")
+                emitter = init_emitter("notifications", sink=sink, service_instance_id="worker-1")
                 with httpx.Client(base_url=base, event_hooks=httpx_hooks(outgoing)) as client:
                     with mtel.scope(user_id="U7", tenant_id="T9", request_id="R3"):
                         with mtel.scope(post_id="P42", comment_id="中文, = 50%"):
@@ -174,9 +174,9 @@ def test_notifications_to_otlp(monkeypatch):
     assert maps_by_event[1]["body"] == maps_by_event[1]["context"] == {}
 
 
-def test_parallel_requests_and_redirects():
+def test_parallel_requests_and_redirects(init_emitter):
     records = []
-    mtel.init("comments", sink=records.append)
+    init_emitter("comments", sink=records.append)
     app = FastAPI()
     policy = mtel.Propagation()
     app.add_middleware(ASGI, propagation=policy)
@@ -253,7 +253,7 @@ def test_requests_session_mounts_on_one_origin_only():
         assert client.get(base + "/local", timeout=5).json() is None
 
 
-def test_flask_stream_and_custom_otlp_path():
+def test_flask_stream_and_custom_otlp_path(init_emitter):
     app = Flask(__name__)
     policy = mtel.Propagation()
     app.wsgi_app = WSGI(app.wsgi_app, propagation=policy)
@@ -284,7 +284,7 @@ def test_flask_stream_and_custom_otlp_path():
         base = f"http://127.0.0.1:{server.server_port}"
         try:
             with otlp_sink(base + "/ingest/logs") as sink, requests.Session() as client:
-                mtel.init("comments", sink=sink)
+                init_emitter("comments", sink=sink)
                 mount_requests(client, base, policy)
                 with mtel.scope(post_id="P42"):
                     response = client.get(base + "/comments", timeout=5)
@@ -448,9 +448,9 @@ def capture_logger(name, handler):
         handler.close()
 
 
-def test_logging_and_loguru_share_fields_and_preserve_application_values():
+def test_logging_and_loguru_share_fields_and_preserve_application_values(init_emitter):
     captured = []
-    mtel.init("comments", sink=captured.append)
+    init_emitter("comments", sink=captured.append)
     handler = mtel.LoggingHandler()
     handle = loguru.add(handler, format=lambda _: "{message}")
     metadata = {"event_name": "comment.failed", "exc_type": "custom", "attempt": 2}
@@ -503,9 +503,9 @@ def test_logging_and_loguru_share_fields_and_preserve_application_values():
     assert payloads == [("payload", "client", 7)]
 
 
-def test_buffered_logging_preserves_native_levels_and_user_fields():
+def test_buffered_logging_preserves_native_levels_and_user_fields(init_emitter):
     events = []
-    mtel.init("comments", sink=events.append)
+    init_emitter("comments", sink=events.append)
     handler = mtel.LoggingHandler(level=5)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     levels = {
@@ -722,7 +722,7 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
             assert fields(link["attributes"])["rel"].string_value == "request"
 
 
-def test_buffered_events_keep_their_original_trace_and_observation_time():
+def test_buffered_events_keep_their_original_trace_and_observation_time(init_emitter):
     captured = []
     original = SpanContext(123, 17, True, TraceFlags(3))
     unrelated = SpanContext(321, 71, False, TraceFlags(1))
@@ -733,7 +733,7 @@ def test_buffered_events_keep_their_original_trace_and_observation_time():
         "trace_id": "own",
         "span_id": "own",
     }
-    mtel.init("comments", sink=otel.TraceIdSink(captured.append))
+    init_emitter("comments", sink=otel.TraceIdSink(captured.append))
     before = time.time_ns()
     with mtel.scope(**local), capture_logger("comments.delay", mtel.LoggingHandler()) as logger:
         with use_span(NonRecordingSpan(original)):
@@ -839,7 +839,7 @@ def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
             assert "private" not in attrs
 
 
-def test_resource_aliases_and_colon_separated_locations():
+def test_resource_aliases_and_colon_separated_locations(init_emitter):
     captured = []
     custom = {
         "deployment_environment": "development",
@@ -853,7 +853,7 @@ def test_resource_aliases_and_colon_separated_locations():
         "pod": "group-a",
         "container": "invoices",
     }
-    mtel.init(
+    init_emitter(
         "comments",
         sink=captured.append,
         service_version="2",
@@ -934,10 +934,10 @@ def test_resource_aliases_and_colon_separated_locations():
             assert not {"code.file.path", "code.line.number"} & attrs.keys()
 
 
-def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
+def test_typed_source_and_log_fields_survive_export_to_multiple_sinks(init_emitter):
     captured = []
     node = {"id": 17, "roles": ["api", "worker"], "active": True}
-    mtel.init(
+    init_emitter(
         "comments",
         sink=captured.append,
         process_id=173,
@@ -974,7 +974,7 @@ def test_typed_source_and_log_fields_survive_export_to_multiple_sinks():
     assert [v.string_value for v in region["roles"].array_value.values] == ["api", "worker"]
 
 
-def test_native_spans_keep_scope_resource_and_original_attributes_after_buffering():
+def test_native_spans_keep_scope_resource_and_original_attributes_after_buffering(init_emitter):
     resource = Resource(
         {"service.name": "existing", "process.pid": 42, "tags": ["a", "b"]},
         schema_url="https://schemas.test/resource",
@@ -990,7 +990,7 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
     parent = SpanContext(321, 71, True, TraceFlags(3), TraceState([("vendor", "ok")]))
     linked = SpanContext(12, 33, True, TraceFlags(3), TraceState([("upstream", "one")]))
     captured = []
-    mtel.init("comments", sink=captured.append, host="node", process_id="99")
+    init_emitter("comments", sink=captured.append, host="node", process_id="99")
     with (
         use_span(NonRecordingSpan(parent)),
         tracer.start_as_current_span(
@@ -1165,7 +1165,7 @@ def test_redirects_strip_all_propagation_headers_until_the_chain_ends():
                 observed.clear()
 
 
-def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
+def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed(init_emitter):
     records = []
     deliveries = []
     logger = logging.getLogger("mtel.test.export")
@@ -1199,7 +1199,7 @@ def test_borrowed_logger_provider_stays_open_and_exporter_logs_are_suppressed():
     )
     provider.add_log_record_processor(Processor())
     try:
-        app = mtel.init(
+        app = init_emitter(
             "comments",
             environment="staging",
             sink=mtel.MultiSink(records.append, OpenTelemetrySink(provider)),
@@ -1221,7 +1221,6 @@ def test_requests_matches_explicit_and_implicit_default_ports():
         response.url = request.url
         response.request = request
         response.status_code = 200
-        response._content = request.headers.get("baggage", "").encode()
         return response
 
     for scheme, port in (("https", 443), ("http", 80)):
@@ -1231,18 +1230,19 @@ def test_requests_matches_explicit_and_implicit_default_ports():
             with requests.Session() as session, mtel.scope(file_id="F42"):
                 session.mount(f"{scheme}://", Mock(send=respond))
                 mount_requests(session, origin)
-                assert session.get(base).content == b"file_id=F42"
-                assert session.get(explicit).content == b"file_id=F42"
-                assert session.get(base + ":8042").content == b""
+                assert session.get(base).request.headers["baggage"] == "file_id=F42"
+                assert session.get(explicit).request.headers["baggage"] == "file_id=F42"
+                assert "baggage" not in session.get(base + ":8042").request.headers
 
 
-def test_logging_format_errors_report_once_without_record_details(monkeypatch, capfd):
+def test_logging_format_errors_report_once_without_record_details(monkeypatch, capfd, init_emitter):
     class Broken:
         def __str__(self):
             raise AttributeError("missing field")
 
     records = []
-    mtel.init("uploads", sink=records.append)
+    init_emitter("uploads", sink=records.append)
+    monkeypatch.setattr(logging, "raiseExceptions", False)
     handler = mtel.LoggingHandler()
     with capture_logger("uploads", handler) as logger, mtel.scope(file_id="F42"):
         monkeypatch.setattr(logger, "propagate", False)

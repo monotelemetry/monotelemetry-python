@@ -1,9 +1,13 @@
+"""Write event batches to ClickHouse. Create the table before recording."""
+
 from clickhouse_connect.driver.client import Client
 
 from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink, validate_table
 
 
 class ClickHouseSink(BatchSink):
+    """Queue events for ClickHouse. Close the emitter before closing the client."""
+
     def __init__(
         self,
         client: Client,
@@ -12,6 +16,15 @@ class ClickHouseSink(BatchSink):
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
+        """Use a clickhouse-connect client and table name. Queue limits must be positive.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.clickhouse import ClickHouseSink
+        >>> def record_upload(client):
+        ...     sink = ClickHouseSink(client, "events", max_queue_size=1024)
+        ...     with mtel.Emitter("uploads", sink=sink) as app:
+        ...         app.event("file.uploaded", size_bytes=4096)
+        """
         self._client = client
         table = validate_table(table, max_parts=2)
         self._table = ".".join(f"`{part}`" for part in table.split("."))

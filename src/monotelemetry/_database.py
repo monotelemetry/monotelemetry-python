@@ -54,6 +54,25 @@ class BatchSink:
         return None
 
     def __call__(self, event: Event) -> None:
+        """Queue one record. A full queue drops the incoming record and reports the failure on stderr.
+
+        >>> import monotelemetry as mtel
+        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
+        ...                     body={}, source={}, context={})
+        >>> import duckdb
+        >>> from monotelemetry.duckdb import DuckDBSink
+        >>> db = duckdb.connect()
+        >>> sink = DuckDBSink(db)
+        >>> _ = db.execute(
+        ...     "CREATE TABLE events(time TIMESTAMP, name VARCHAR,"
+        ...     " body JSON, source JSON, context JSON)"
+        ... )
+        >>> sink(record)
+        >>> sink.close()
+        >>> db.execute("SELECT name FROM events").fetchone()
+        ('file.uploaded',)
+        >>> db.close()
+        """
         row = None
         with suppress(Exception):
             canonical = {
@@ -128,6 +147,16 @@ class BatchSink:
                 self._condition.notify_all()
 
     def flush(self, timeout_millis: int = 30000) -> None:
+        """Wait for queued writes up to timeout_millis, leaving the sink open.
+
+        >>> import duckdb
+        >>> from monotelemetry.duckdb import DuckDBSink
+        >>> db = duckdb.connect()
+        >>> sink = DuckDBSink(db)
+        >>> sink.flush(timeout_millis=5000)
+        >>> sink.close()
+        >>> db.close()
+        """
         with self._condition:
             target = self._flush_to = self._submitted
             self._condition.notify_all()
@@ -146,5 +175,14 @@ class BatchSink:
             _warn(f"{type(self).__name__} timed out waiting for pending writes")
 
     def close(self) -> None:
+        """Stop accepting events and wait up to 30 seconds for pending writes. Close the client separately.
+
+        >>> import duckdb
+        >>> from monotelemetry.duckdb import DuckDBSink
+        >>> db = duckdb.connect()
+        >>> sink = DuckDBSink(db)
+        >>> sink.close()
+        >>> db.close()
+        """
         self._stop()
         atexit.unregister(self._stop)

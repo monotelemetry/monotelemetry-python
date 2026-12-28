@@ -1,3 +1,5 @@
+"""Install interceptors on trusted gRPC servers and channels."""
+
 import inspect
 from contextvars import copy_context
 from functools import partial, wraps
@@ -30,6 +32,12 @@ class _AsyncContext(_CallContext):
 
 class _Server:
     def __init__(self, propagation: Propagation | None = None):
+        """Choose the propagator used to read incoming metadata.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.grpc import ServerInterceptor
+        >>> interceptor = ServerInterceptor(mtel.Propagation())
+        """
         self.propagation = propagation or Propagation()
 
     def _wrap(self, handler, scope):
@@ -79,14 +87,36 @@ class _Server:
 
 
 class ServerInterceptor(_Server, grpc.ServerInterceptor):
+    """Restore context for synchronous gRPC handlers and response iterators."""
+
     def intercept_service(self, continuation, handler_call_details):
+        """Let gRPC wrap the selected handler with the incoming bindings.
+
+        >>> import grpc
+        >>> from concurrent.futures import ThreadPoolExecutor
+        >>> from monotelemetry.grpc import ServerInterceptor
+        >>> with ThreadPoolExecutor() as pool:
+        ...     server = grpc.server(pool, interceptors=[ServerInterceptor()])
+        ...     _ = server.stop(None)
+        """
         scope = self.propagation._incoming(handler_call_details.invocation_metadata or ())
         with _bind(*scope):
             return self._wrap(continuation(handler_call_details), scope)
 
 
 class AsyncServerInterceptor(_Server, grpc.aio.ServerInterceptor):
+    """Restore context for asynchronous gRPC handlers and response iterators."""
+
     async def intercept_service(self, continuation, handler_call_details):
+        """Let grpc.aio wrap the selected handler with the incoming bindings.
+
+        >>> import asyncio, grpc
+        >>> from monotelemetry.grpc import AsyncServerInterceptor
+        >>> async def configure():
+        ...     server = grpc.aio.server(interceptors=[AsyncServerInterceptor()])
+        ...     await server.stop(None)
+        >>> asyncio.run(configure())
+        """
         scope = self.propagation._incoming(handler_call_details.invocation_metadata or ())
         with _bind(*scope):
             return self._wrap(await continuation(handler_call_details), scope)
@@ -103,6 +133,12 @@ class _Details(grpc.ClientCallDetails):
 
 class _Client:
     def __init__(self, propagation: Propagation | None = None):
+        """Choose the propagator used for outgoing RPCs.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.grpc import ClientInterceptor
+        >>> interceptor = ClientInterceptor(mtel.Propagation())
+        """
         self.propagation = propagation or Propagation()
 
     def _call(self, continuation, details, request):
@@ -131,16 +167,54 @@ class ClientInterceptor(
     grpc.StreamUnaryClientInterceptor,
     grpc.StreamStreamClientInterceptor,
 ):
+    """Inject outgoing metadata for all synchronous RPC shapes."""
+
     def intercept_unary_unary(self, continuation, client_call_details, request):
+        """Forward shared fields on an RPC with one request and one response.
+
+        >>> import grpc
+        >>> from monotelemetry.grpc import ClientInterceptor
+        >>> creds = grpc.ssl_channel_credentials()
+        >>> with grpc.secure_channel("index.internal:443", creds) as channel:
+        ...     client = grpc.intercept_channel(channel, ClientInterceptor())
+        ...     rpc = client.unary_unary("/files.Index/Run")
+        """
         return self._call(continuation, client_call_details, request)
 
     def intercept_unary_stream(self, continuation, client_call_details, request):
+        """Forward shared fields on an RPC with one request and a response stream.
+
+        >>> import grpc
+        >>> from monotelemetry.grpc import ClientInterceptor
+        >>> creds = grpc.ssl_channel_credentials()
+        >>> with grpc.secure_channel("index.internal:443", creds) as channel:
+        ...     client = grpc.intercept_channel(channel, ClientInterceptor())
+        ...     rpc = client.unary_stream("/files.Index/Run")
+        """
         return self._call(continuation, client_call_details, request)
 
     def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
+        """Forward shared fields on an RPC with a request stream and one response.
+
+        >>> import grpc
+        >>> from monotelemetry.grpc import ClientInterceptor
+        >>> creds = grpc.ssl_channel_credentials()
+        >>> with grpc.secure_channel("index.internal:443", creds) as channel:
+        ...     client = grpc.intercept_channel(channel, ClientInterceptor())
+        ...     rpc = client.stream_unary("/files.Index/Run")
+        """
         return self._call(continuation, client_call_details, request_iterator)
 
     def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
+        """Forward shared fields on an RPC with a request stream and a response stream.
+
+        >>> import grpc
+        >>> from monotelemetry.grpc import ClientInterceptor
+        >>> creds = grpc.ssl_channel_credentials()
+        >>> with grpc.secure_channel("index.internal:443", creds) as channel:
+        ...     client = grpc.intercept_channel(channel, ClientInterceptor())
+        ...     rpc = client.stream_stream("/files.Index/Run")
+        """
         return self._call(continuation, client_call_details, request_iterator)
 
 
@@ -167,4 +241,14 @@ class _StreamStream(_Client, grpc.aio.StreamStreamClientInterceptor):
 def aio_client_interceptors(
     propagation: Propagation | None = None,
 ) -> list[grpc.aio.ClientInterceptor]:
+    """Return the four client interceptors required to cover all grpc.aio RPC shapes.
+
+    >>> import grpc
+    >>> from monotelemetry.grpc import aio_client_interceptors
+    >>> async def connect():
+    ...     return grpc.aio.secure_channel(
+    ...         "index.internal:443", grpc.ssl_channel_credentials(),
+    ...         interceptors=aio_client_interceptors(),
+    ...     )
+    """
     return [cls(propagation) for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)]

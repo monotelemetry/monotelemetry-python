@@ -1,3 +1,5 @@
+"""Write event batches to DuckDB. Create the table before recording."""
+
 from duckdb import DuckDBPyConnection
 
 from ._database import (
@@ -10,6 +12,8 @@ from ._database import (
 
 
 class DuckDBSink(BatchSink):
+    """Queue events for DuckDB. Close the emitter before closing the connection."""
+
     def __init__(
         self,
         connection: DuckDBPyConnection,
@@ -18,6 +22,15 @@ class DuckDBSink(BatchSink):
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
+        """Use a DuckDB connection and table name. Queue limits must be positive.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.duckdb import DuckDBSink
+        >>> def record_upload(connection):
+        ...     sink = DuckDBSink(connection, "events", max_queue_size=1024)
+        ...     with mtel.Emitter("uploads", sink=sink) as app:
+        ...         app.event("file.uploaded", size_bytes=4096)
+        """
         target = ".".join(f'"{part}"' for part in validate_table(table).split("."))
         self._connection = connection
         self._insert = f"""

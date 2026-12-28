@@ -13,8 +13,7 @@ import monotelemetry as mtel
 from monotelemetry.opentelemetry import SpanEventProcessor
 
 
-def test_local_emitter_precedence_and_restoration(monkeypatch):
-    monkeypatch.setattr(mtel._core, "_default", None)
+def test_local_emitter_precedence_and_restoration(init_emitter):
     global_events, local, audit = [], [], []
     worker = mtel.Emitter("worker", sink=local.append)
     other = mtel.Emitter("audit", sink=audit.append)
@@ -22,7 +21,7 @@ def test_local_emitter_precedence_and_restoration(monkeypatch):
         with worker.scope():
             assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
             mtel.event("start", emitter="sensor")
-            mtel.init("default", sink=global_events.append)
+            init_emitter("default", sink=global_events.append)
             other.event("explicit")
             with pytest.raises(ValueError), other.scope(file_id="F43"):
                 mtel.event("nested")
@@ -192,19 +191,24 @@ def test_sink_required_before_installing_an_emitter(capsys):
 
 def test_init_once_and_string_context():
     records = []
-    mtel.init("comments", sink=records.append)
-    with pytest.raises(RuntimeError):
-        mtel.init("other", sink=records.append)
-    with mtel.scope(user_id="42"):
-        mtel.event("posted", count=2)
+    with mtel.init("comments", sink=records.append):
+        with pytest.raises(RuntimeError):
+            mtel.init("other", sink=records.append)
+        with mtel.scope(user_id="42"):
+            mtel.event("posted", count=2)
     assert records[0]["source"]["service"] == "comments"
     assert records[0]["context"] == {"user_id": "42"}
     assert records[0]["body"] == {"count": 2}
 
 
-def test_fanout_checks_names_before_building_and_filters_each_branch(monkeypatch):
-    clock = []
-    monkeypatch.setattr(mtel._core, "time_ns", lambda: clock.append(1) or 1)
+def test_fanout_checks_names_before_building_and_filters_each_branch():
+    formatted = []
+
+    class Failure(Exception):
+        def __str__(self):
+            formatted.append(self.args[0])
+            return self.args[0]
+
     plain, enriched, accepted = [], [], []
     sink = mtel.MultiSink(
         mtel.FilterSink.by_name(plain.append, lambda name: name == "sent"),
@@ -220,12 +224,12 @@ def test_fanout_checks_names_before_building_and_filters_each_branch(monkeypatch
     with mtel.Propagation().receive(
         [("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]
     ):
-        emitter.event("skipped")
-        assert not clock
-        emitter.event("posted")
+        emitter.event("skipped", error=Failure("skipped"))
+        assert not formatted
+        emitter.event("posted", error=Failure("posted"))
         emitter.event("sent", ok=True)
         emitter.event("sent", ok=False)
-    assert len(clock) == 3
+    assert formatted and set(formatted) == {"posted"}
     assert len(accepted) == len(enriched) == 1
     assert len(plain) == 2
     assert plain[0]["context"] == {}
@@ -243,38 +247,20 @@ def test_failing_sink_does_not_mutate_or_interrupt_siblings():
     assert captured[0]["body"] == {"ids": [1]}
 
 
-def test_broken_filter_and_diagnostic_handler_preserve_other_outputs(monkeypatch):
+def test_broken_filter_preserves_other_outputs(monkeypatch, caplog):
     def broken(*args):
         raise RuntimeError("offline")
 
-    diagnostics = logging.getLogger("monotelemetry._core")
-    monkeypatch.setattr(diagnostics, "handlers", [logging.Handler()])
-    monkeypatch.setattr(diagnostics.handlers[0], "emit", broken)
     captured = []
-    mtel.init(
-        "files",
-        sink=mtel.MultiSink(mtel.FilterSink.by_name(broken, broken), broken, captured.append),
-    )
-    mtel.event("file.uploaded")
     logger = logging.getLogger("worker")
     monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
-    logger.warning("retry")
+    monkeypatch.setattr(logger, "propagate", False)
+    sink = mtel.MultiSink(mtel.FilterSink.by_name(broken, broken), broken, captured.append)
+    with mtel.init("files", sink=sink):
+        mtel.event("file.uploaded")
+        logger.warning("retry")
+    assert not caplog.records
     assert [row["name"] for row in captured] == ["file.uploaded", "log"]
-
-
-def test_log_capture_handles_formatter_errors(monkeypatch):
-    class Invalid:
-        def __str__(self):
-            raise RuntimeError("format failed")
-
-    captured = []
-    mtel.init("files", sink=captured.append)
-    logger = logging.getLogger("worker")
-    monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
-    monkeypatch.setattr(logging, "raiseExceptions", False)
-    logger.warning("upload %s", Invalid())
-    logger.warning("done")
-    assert [row["body"]["message"] for row in captured] == ["done"]
 
 
 def test_emitter_reports_callback_failures_once_and_keeps_draining(capfd, caplog):

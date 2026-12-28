@@ -49,6 +49,21 @@ def _trace(source) -> tuple[int, int, int] | None:
 
 
 class TraceIdSink(_Wrapper):
+    """Fill a missing trace_id from the active OpenTelemetry span.
+
+    >>> import monotelemetry as mtel
+    >>> from opentelemetry.sdk.trace import TracerProvider
+    >>> events = []
+    >>> from monotelemetry.opentelemetry import TraceIdSink
+    >>> provider = TracerProvider()
+    >>> with provider.get_tracer("uploads").start_as_current_span("index"):
+    ...     with mtel.Emitter(sink=TraceIdSink(events.append)) as app:
+    ...         app.event("file.indexed")
+    >>> len(events[0]["context"]["trace_id"])
+    32
+    >>> provider.shutdown()
+    """
+
     def _deliver(self, sink: Sink, event: Event) -> None:
         source = event["source"]
         trace = _trace(source)

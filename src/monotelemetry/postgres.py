@@ -1,3 +1,5 @@
+"""Write event batches to PostgreSQL. Create the table before recording."""
+
 from contextlib import nullcontext
 
 from psycopg import Connection, sql
@@ -14,6 +16,8 @@ from ._database import (
 
 
 class PostgresSink(BatchSink):
+    """Queue events for PostgreSQL. Close the emitter before closing the connection."""
+
     _retryable = (DeadlockDetected, SerializationFailure)
 
     def __init__(
@@ -24,6 +28,15 @@ class PostgresSink(BatchSink):
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
+        """Use a psycopg connection or pool and table name. Queue limits must be positive.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.postgres import PostgresSink
+        >>> def record_upload(connection):
+        ...     sink = PostgresSink(connection, "events", max_queue_size=1024)
+        ...     with mtel.Emitter("uploads", sink=sink) as app:
+        ...         app.event("file.uploaded", size_bytes=4096)
+        """
         parts = validate_table(table, max_parts=2).split(".")
         if any(len(part) > 63 for part in parts):
             raise ValueError("PostgreSQL identifier too long")

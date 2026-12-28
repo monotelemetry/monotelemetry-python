@@ -1,3 +1,5 @@
+"""Write event batches to BigQuery. Create the table before recording."""
+
 import json
 import re
 
@@ -10,6 +12,8 @@ _NO_RETRY = Retry(predicate=lambda _: False)
 
 
 class BigQuerySink(BatchSink):
+    """Queue events for BigQuery. Close the emitter before closing the client."""
+
     def __init__(
         self,
         client: Client,
@@ -18,6 +22,15 @@ class BigQuerySink(BatchSink):
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
+        """Use a BigQuery client and project.dataset.table name. Queue limits must be positive.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.bigquery import BigQuerySink
+        >>> def record_upload(client):
+        ...     sink = BigQuerySink(client, "project.telemetry.events", max_queue_size=1024)
+        ...     with mtel.Emitter("uploads", sink=sink) as app:
+        ...         app.event("file.uploaded", size_bytes=4096)
+        """
         if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", table):
             raise ValueError("Expected project.dataset.table")
         self._client = client
