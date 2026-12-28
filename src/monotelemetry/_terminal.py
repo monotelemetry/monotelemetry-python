@@ -27,13 +27,32 @@ def _field(key: str, value: Any) -> str:
 
 
 class TerminalSink:
+    """Print one human-readable line per event to standard error."""
+
     def __init__(self, *, color: bool | None = None, show_source: bool = False):
+        """Choose source visibility and color. By default color follows the terminal and NO_COLOR.
+
+        >>> import monotelemetry as mtel
+        >>> sink = mtel.TerminalSink(show_source=True, color=False)
+        """
         if color is None:
             color = "NO_COLOR" not in os.environ and bool(sys.stderr and sys.stderr.isatty())
         self.color = color
         self.show_source = show_source
 
     def __call__(self, record: Event) -> None:
+        """Write a formatted record to standard error.
+
+        >>> import monotelemetry as mtel
+        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
+        ...                     body={}, source={}, context={})
+        >>> from contextlib import redirect_stderr
+        >>> from io import StringIO
+        >>> with redirect_stderr(StringIO()) as output:
+        ...     mtel.TerminalSink(color=False)(record)
+        >>> "file.uploaded" in output.getvalue()
+        True
+        """
         body = record["body"]
         label = "EVENT"
         if isinstance(body, _LogBody):

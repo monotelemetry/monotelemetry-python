@@ -1,3 +1,5 @@
+"""Propagate context on trusted HTTP routes and clients."""
+
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -5,11 +7,30 @@ from .propagation import Propagation
 
 
 class ASGI:
+    """Wrap an ASGI application to bind incoming context on HTTP and WebSocket requests."""
+
     def __init__(self, app, *, propagation: Propagation | None = None):
+        """Wrap the application with an optional propagation policy.
+
+        >>> from fastapi import FastAPI
+        >>> from monotelemetry.http import ASGI
+        >>> app = ASGI(FastAPI())
+        """
         self.app = app
         self.propagation = propagation or Propagation()
 
     async def __call__(self, scope, receive, send):
+        """Run the application with incoming headers bound until the call finishes.
+
+        >>> import monotelemetry as mtel
+        >>> import asyncio
+        >>> from monotelemetry.http import ASGI
+        >>> async def handle(scope, receive, send):
+        ...     print(mtel.context()["file_id"])
+        >>> request = {"type": "http", "headers": [(b"baggage", b"file_id=F42")]}
+        >>> asyncio.run(ASGI(handle)(request, None, None))
+        F42
+        """
         if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         headers = (
@@ -20,11 +41,29 @@ class ASGI:
 
 
 class WSGI:
+    """Bind incoming context for a WSGI request, including response iteration."""
+
     def __init__(self, app, *, propagation: Propagation | None = None):
+        """Wrap a WSGI application before serving trusted requests.
+
+        >>> from flask import Flask
+        >>> from monotelemetry.http import WSGI
+        >>> app = Flask("uploads")
+        >>> app.wsgi_app = WSGI(app.wsgi_app)
+        """
         self.app = app
         self.propagation = propagation or Propagation()
 
     def __call__(self, environ, start_response):
+        """Yield response chunks with the request context active.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.http import WSGI
+        >>> def handle(environ, start_response):
+        ...     yield mtel.context()["file_id"].encode()
+        >>> list(WSGI(handle)({"HTTP_BAGGAGE": "file_id=F42"}, None))
+        [b'F42']
+        """
         headers = (
             (name, environ["HTTP_" + name])
             for name in ("BAGGAGE", "TRACEPARENT", "TRACESTATE")
@@ -43,6 +82,14 @@ class WSGI:
 def httpx_hooks(
     propagation: Propagation | None = None, *, asynchronous: bool = False, origin: str | None = None
 ) -> dict[str, list[Callable[..., Awaitable[None] | None]]]:
+    """Build HTTPX request hooks. Limit a shared client to a trusted origin and set asynchronous for AsyncClient.
+
+    >>> import httpx
+    >>> from monotelemetry.http import httpx_hooks
+    >>> hooks = httpx_hooks(origin="https://index.internal")
+    >>> with httpx.Client(event_hooks=hooks) as client:
+    ...     assert client.event_hooks["request"]
+    """
     from httpx import URL
 
     propagation = propagation or Propagation()
@@ -82,6 +129,13 @@ def httpx_hooks(
 
 
 def mount_requests(session, origin: str, propagation: Propagation | None = None) -> None:
+    """Enable context propagation on a requests session for one trusted origin.
+
+    >>> import requests
+    >>> from monotelemetry.http import mount_requests
+    >>> with requests.Session() as session:
+    ...     mount_requests(session, "https://index.internal")
+    """
     propagation = propagation or Propagation()
     target = urlsplit(origin)
     if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:

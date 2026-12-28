@@ -1,3 +1,5 @@
+"""Export events as OpenTelemetry logs or capture spans as events."""
+
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:

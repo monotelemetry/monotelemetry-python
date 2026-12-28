@@ -1,3 +1,5 @@
+"""Write event batches to Snowflake. Create the table before recording."""
+
 from snowflake.connector import SnowflakeConnection
 
 from ._database import (
@@ -17,6 +19,8 @@ _INSERT = """
 
 
 class SnowflakeSink(BatchSink):
+    """Queue events for Snowflake. Close the emitter before closing the connection."""
+
     def __init__(
         self,
         connection: SnowflakeConnection,
@@ -25,6 +29,15 @@ class SnowflakeSink(BatchSink):
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
+        """Use a Snowflake connector connection and table name. Queue limits must be positive.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.snowflake import SnowflakeSink
+        >>> def record_upload(connection):
+        ...     sink = SnowflakeSink(connection, "events", max_queue_size=1024)
+        ...     with mtel.Emitter("uploads", sink=sink) as app:
+        ...         app.event("file.uploaded", size_bytes=4096)
+        """
         self._connection = connection
         self._table = validate_table(table)
         super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)

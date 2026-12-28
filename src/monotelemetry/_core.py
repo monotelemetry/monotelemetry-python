@@ -19,6 +19,16 @@ class _Source(dict[str, Any]):
 
 
 class Event(TypedDict):
+    """One occurrence with a UTC timestamp, name, per-event body, source and shared string fields.
+
+    >>> import monotelemetry as mtel
+    >>> events = []
+    >>> with mtel.Emitter("uploads", sink=events.append) as app:
+    ...     app.event("file.uploaded", size_bytes=4096)
+    >>> events[0]["body"]
+    {'size_bytes': 4096}
+    """
+
     time: str
     name: str
     body: dict[str, Any]
@@ -27,6 +37,15 @@ class Event(TypedDict):
 
 
 def add_context(event: Event, key: str, value: str) -> Event:
+    """Return a record with a missing context field filled. Existing values win.
+
+    >>> import monotelemetry as mtel
+    >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
+    ...                     body={}, source={}, context={})
+    >>> tagged = mtel.add_context(record, "file_id", "F42")
+    >>> tagged["context"], record["context"]
+    ({'file_id': 'F42'}, {})
+    """
     fields = event["context"]
     if key in fields:
         return event
@@ -143,10 +162,32 @@ def _finish(output: Sink, *, close: bool) -> None:
 
 
 class MultiSink:
+    """Deliver separate copies to multiple destinations, isolating failures between sinks."""
+
     def __init__(self, *sinks: Sink):
+        """Combine sinks in delivery order.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> archive = []
+        >>> sink = mtel.MultiSink(events.append, archive.append)
+        >>> with mtel.Emitter(sink=sink) as app:
+        ...     app.event("file.uploaded")
+        >>> events == archive
+        True
+        """
         self._sinks = sinks
 
     def enabled(self, name: str) -> bool:
+        """Check whether any destination accepts the event name.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> archive = []
+        >>> sink = mtel.MultiSink(events.append, archive.append)
+        >>> sink.enabled("file.uploaded")
+        True
+        """
         with suppress(Exception):
             return any(_enabled(sink, name) for sink in self._sinks)
         return True
@@ -167,6 +208,18 @@ class MultiSink:
                 sink(deepcopy(event))
 
     def __call__(self, event: Event) -> None:
+        """Forward an existing record to the selected sinks.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> archive = []
+        >>> sink = mtel.MultiSink(events.append, archive.append)
+        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
+        ...                     body={}, source={}, context={})
+        >>> sink(record)
+        >>> len(events), len(archive)
+        (1, 1)
+        """
         target = self._select(event["name"])
         if target is not None:
             target(event)
@@ -174,9 +227,22 @@ class MultiSink:
 
 class _Wrapper:
     def __init__(self, sink: Sink):
+        """Wrap a destination while keeping its lifecycle under the emitter.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> sink = mtel.TraceIdSink(events.append)
+        """
         self._sink = sink
 
     def enabled(self, name: str) -> bool:
+        """Check whether the wrapped destination accepts the name.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> mtel.TraceIdSink(events.append).enabled("file.indexed")
+        True
+        """
         return _enabled(self._sink, name)
 
     def _select(self, name: str) -> Sink | None:
@@ -187,18 +253,54 @@ class _Wrapper:
         sink(event)
 
     def __call__(self, event: Event) -> None:
+        """Apply the wrapper to a record before forwarding it.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
+        ...                     body={}, source={}, context={})
+        >>> sink = mtel.TraceIdSink(events.append)
+        >>> sink(record)
+        >>> events[0]["name"]
+        'file.uploaded'
+        """
         target = self._select(event["name"])
         if target is not None:
             target(event)
 
 
 class FilterSink(_Wrapper):
+    """Route selected events to one sink. Construct with by_name or by_event."""
+
     @classmethod
     def by_name(cls, sink: Sink, accepts: Callable[[str], bool]) -> "FilterSink":
+        """Test the event name before building a record.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> uploads = mtel.FilterSink.by_name(events.append, lambda name: name == "file.uploaded")
+        >>> with mtel.Emitter(sink=uploads) as app:
+        ...     app.event("file.uploaded")
+        ...     app.event("file.indexed")
+        >>> [e["name"] for e in events]
+        ['file.uploaded']
+        """
         return cls(sink, _by_name=accepts)
 
     @classmethod
     def by_event(cls, sink: Sink, accepts: Callable[[Event], bool]) -> "FilterSink":
+        """Test a complete record, including its body, source and context.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> selected = mtel.FilterSink.by_event(
+        ...     events.append, lambda e: e["context"].get("file_id") == "F42"
+        ... )
+        >>> with mtel.Emitter(sink=selected) as app, mtel.scope(file_id="F42"):
+        ...     app.event("file.indexed")
+        >>> len(events)
+        1
+        """
         return cls(sink, _by_event=accepts)
 
     def __init__(
@@ -208,6 +310,12 @@ class FilterSink(_Wrapper):
         _by_name: Callable[[str], bool] | None = None,
         _by_event: Callable[[Event], bool] | None = None,
     ):
+        """Use the public factories to choose when the predicate runs.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> uploads = mtel.FilterSink.by_name(events.append, lambda name: name == "file.uploaded")
+        """
         if (_by_name is None) == (_by_event is None):
             raise TypeError("Use FilterSink.by_name or FilterSink.by_event")
         super().__init__(sink)
@@ -215,6 +323,14 @@ class FilterSink(_Wrapper):
         self._by_event = _by_event
 
     def enabled(self, name: str) -> bool:
+        """Check the name predicate and the inner sink. Record predicates run later.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> uploads = mtel.FilterSink.by_name(events.append, lambda name: name == "file.uploaded")
+        >>> uploads.enabled("file.indexed")
+        False
+        """
         return (self._by_name is None or self._by_name(name)) and super().enabled(name)
 
     def _select(self, name: str) -> Sink | None:
@@ -228,7 +344,27 @@ class FilterSink(_Wrapper):
 
 
 class Emitter(AbstractContextManager["Emitter"]):
+    """Send events to a sink with fixed source fields. Use a with block to close it on exit.
+
+    >>> import monotelemetry as mtel
+    >>> events = []
+    >>> with mtel.Emitter("uploads", sink=events.append) as app:
+    ...     app.event("file.uploaded", size_bytes=4096)
+    >>> events[0]["source"]["service"]
+    'uploads'
+    """
+
     def __init__(self, /, service: str | None = None, *, sink: Sink, **source: Any):
+        """Create an independent emitter. Extra keyword arguments become source fields.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> app = mtel.Emitter("uploads", sink=events.append, region="eu")
+        >>> app.event("file.uploaded")
+        >>> app.close()
+        >>> events[0]["source"]["region"]
+        'eu'
+        """
         if not callable(sink):
             raise TypeError("sink must be callable")
         self._source = deepcopy(source)
@@ -242,6 +378,16 @@ class Emitter(AbstractContextManager["Emitter"]):
 
     @contextmanager
     def scope(self, /, **fields: str) -> Iterator["Emitter"]:
+        """Select this emitter on entry and optionally overlay shared fields until exit.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> with mtel.Emitter("worker", sink=events.append) as app:
+        ...     with mtel.scope(project_id="P7"), app.scope(file_id="F42"):
+        ...         mtel.event("file.indexed")
+        >>> events[0]["context"]
+        {'project_id': 'P7', 'file_id': 'F42'}
+        """
         token = _local.set(self)
         try:
             with scope(**fields):
@@ -250,14 +396,44 @@ class Emitter(AbstractContextManager["Emitter"]):
             _local.reset(token)
 
     def event(self, name: str, /, **body: Any) -> None:
+        """Record with this emitter and the active context, regardless of the default emitter.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> with mtel.Emitter("uploads", sink=events.append) as app:
+        ...     app.event("file.uploaded", size_bytes=4096)
+        >>> events[0]["name"]
+        'file.uploaded'
+        """
         _emit(self, name, body)
 
     def flush(self) -> None:
+        """Ask the sinks to finish pending writes and keep recording.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> with mtel.Emitter(sink=events.append) as app:
+        ...     app.event("file.uploaded")
+        ...     app.flush()
+        ...     app.event("file.indexed")
+        >>> len(events)
+        2
+        """
         if not self._closed:
             for output in self._outputs:
                 _finish(output, close=False)
 
     def close(self) -> None:
+        """Drain outputs and close those not shared by another emitter. Closing the default releases it.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> app = mtel.init("uploads", sink=events.append)
+        >>> try:
+        ...     mtel.event("file.uploaded")
+        ... finally:
+        ...     app.close()
+        """
         global _default
         with _init_lock:
             if self._closed:
@@ -271,6 +447,15 @@ class Emitter(AbstractContextManager["Emitter"]):
             _finish(output, close=id(output) not in shared)
 
     def __exit__(self, exc_type, exc, traceback) -> None:
+        """Close the emitter when leaving a with block, including on exceptions.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> with mtel.Emitter("uploads", sink=events.append) as app:
+        ...     app.event("file.uploaded", size_bytes=4096)
+        >>> len(events)
+        1
+        """
         self.close()
 
 
@@ -284,6 +469,15 @@ def _current_emitter() -> Emitter | None:
 
 
 def init(service: str, *, sink: Sink, **source: Any) -> Emitter:
+    """Install the default emitter and return it. A second installation before close raises RuntimeError.
+
+    >>> import monotelemetry as mtel
+    >>> events = []
+    >>> with mtel.init("uploads", sink=events.append):
+    ...     mtel.event("file.uploaded")
+    >>> events[0]["source"]["service"]
+    'uploads'
+    """
     global _default
     with _init_lock:
         if _default is not None:
@@ -297,6 +491,13 @@ def _bindings() -> _Bindings:
 
 
 def context() -> dict[str, str]:
+    """Return a copy of the current shared fields.
+
+    >>> import monotelemetry as mtel
+    >>> with mtel.scope(file_id="F42"):
+    ...     mtel.context()
+    {'file_id': 'F42'}
+    """
     return _bindings().values.copy()
 
 
@@ -316,12 +517,31 @@ def _activate(
 
 
 def scope(**fields: str) -> AbstractContextManager[None]:
+    """Overlay string fields on entry. Nested scopes may shadow keys and restore them on exit.
+
+    >>> import monotelemetry as mtel
+    >>> with mtel.scope(file_id="F42"):
+    ...     with mtel.scope(file_id="F43"):
+    ...         print(mtel.context()["file_id"])
+    ...     print(mtel.context()["file_id"])
+    F43
+    F42
+    """
     if any(not isinstance(value, str) for value in fields.values()):
         raise TypeError("Context values must be strings")
     return _activate(fields, inherit=True)
 
 
 def event(name: str, /, **body: Any) -> None:
+    """Record with the local or default emitter. Without either, the call has no effect.
+
+    >>> import monotelemetry as mtel
+    >>> events = []
+    >>> with mtel.init("uploads", sink=events.append), mtel.scope(file_id="F42"):
+    ...     mtel.event("file.indexed", page_count=3)
+    >>> events[0]["body"], events[0]["context"]
+    ({'page_count': 3}, {'file_id': 'F42'})
+    """
     emitter = _current_emitter()
     if emitter is not None:
         _emit(emitter, name, body)

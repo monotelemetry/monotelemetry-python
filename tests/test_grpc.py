@@ -14,9 +14,9 @@ from monotelemetry.grpc import (
 )
 
 
-def test_sync_grpc_scope():
+def test_sync_grpc_scope(init_emitter):
     records = []
-    mtel.init("notifications", sink=records.append)
+    init_emitter("notifications", sink=records.append)
     policy = mtel.Propagation()
     server = grpc.server(ThreadPoolExecutor(2), interceptors=[ServerInterceptor(policy)])
 
@@ -64,9 +64,9 @@ def test_sync_grpc_scope():
     assert records[4]["context"] == {}
 
 
-def test_async_grpc_stream():
+def test_async_grpc_stream(init_emitter):
     records = []
-    mtel.init("notifications", sink=records.append)
+    init_emitter("notifications", sink=records.append)
 
     async def run():
         policy = mtel.Propagation()
@@ -248,7 +248,7 @@ def test_async_grpc_done_callbacks_keep_their_registration_scope():
 
 
 @pytest.mark.parametrize("local_first", [True, False])
-def test_local_interceptor_wins_for_overlapping_calls_in_either_order(local_first):
+def test_local_interceptor_wins_for_overlapping_calls_in_either_order(local_first, init_emitter):
     class Local(grpc.ServerInterceptor):
         def intercept_service(self, continuation, details):
             handler = continuation(details)
@@ -260,7 +260,7 @@ def test_local_interceptor_wins_for_overlapping_calls_in_either_order(local_firs
             return grpc.unary_unary_rpc_method_handler(run)
 
     records = []
-    mtel.init("files", sink=records.append)
+    init_emitter("files", sink=records.append)
     chain = [Local(), ServerInterceptor()] if local_first else [ServerInterceptor(), Local()]
     started = Event()
     resume = Event()

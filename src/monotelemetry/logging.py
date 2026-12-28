@@ -1,3 +1,5 @@
+"""Capture standard Python logging records with the active emitter."""
+
 import logging
 import os
 
@@ -14,7 +16,21 @@ class _LogBody(dict):
 
 
 class LoggingHandler(logging.Handler):
+    """Attach to a Python logger to capture records as events. An event_name extra overrides "log"."""
+
     def emit(self, record: logging.LogRecord) -> None:
+        """Record the message, level and extra attributes when an emitter is active.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> import logging
+        >>> logger = logging.Logger("uploads")
+        >>> logger.addHandler(mtel.LoggingHandler())
+        >>> with mtel.init("uploads", sink=events.append):
+        ...     logger.info("Indexed", extra={"event_name": "file.indexed"})
+        >>> events[0]["name"]
+        'file.indexed'
+        """
         from .opentelemetry._context import _capture, _CapturedSource, _current_span, _suppressed
 
         emitter = _current_emitter()

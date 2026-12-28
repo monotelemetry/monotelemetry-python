@@ -1,3 +1,5 @@
+"""Carry shared fields as W3C Baggage and forward Trace Context on trusted calls."""
+
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
@@ -68,6 +70,18 @@ def _bind(bindings: _Bindings, remote: tuple[str, str] | None) -> Iterator[None]
 
 
 class TraceIdSink(_Wrapper):
+    """Fill a missing trace_id from the incoming W3C traceparent at delivery.
+
+    >>> import monotelemetry as mtel
+    >>> events = []
+    >>> parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    >>> with mtel.Propagation().receive({"traceparent": parent}):
+    ...     with mtel.Emitter(sink=mtel.TraceIdSink(events.append)) as app:
+    ...         app.event("file.indexed")
+    >>> events[0]["context"]["trace_id"]
+    '4bf92f3577b34da6a3ce929d0e0e4736'
+    """
+
     def _deliver(self, sink: Sink, event: Event) -> None:
         if remote := _REMOTE.get():
             event = add_context(event, "trace_id", remote[0][3:35])
@@ -75,6 +89,8 @@ class TraceIdSink(_Wrapper):
 
 
 class Propagation:
+    """Read incoming headers and prepare outgoing updates without creating spans."""
+
     @staticmethod
     def _baggage(existing: str) -> str | None:
         values, properties = _bindings()
@@ -166,9 +182,26 @@ class Propagation:
         return fields, (parent, state if _valid_state(state) else "")
 
     def receive(self, headers: _Headers) -> AbstractContextManager[None]:
+        """Bind incoming fields for the block, preserving local values and restoring them on exit.
+
+        >>> import monotelemetry as mtel
+        >>> propagation = mtel.Propagation()
+        >>> with propagation.receive({"baggage": "file_id=F42"}):
+        ...     mtel.context()
+        {'file_id': 'F42'}
+        """
         return _bind(*self._incoming(_header_items(headers)))
 
     def inject_headers(self, headers: _Headers = ()) -> dict[str, str]:
+        """Return only header updates. Existing members win and either trace header prevents trace injection.
+
+        >>> import monotelemetry as mtel
+        >>> headers = {"baggage": "project_id=P7"}
+        >>> with mtel.scope(file_id="F42"):
+        ...     headers.update(mtel.Propagation().inject_headers(headers))
+        >>> headers["baggage"]
+        'project_id=P7,file_id=F42'
+        """
         baggage: list[str] | None = []
         has_trace = False
         for key, value in _header_items(headers):

@@ -1,3 +1,5 @@
+"""Write event batches to ScopeDB. Create the table before recording."""
+
 import json
 import sys
 
@@ -15,6 +17,8 @@ def _integer(value: str) -> int | str:
 
 
 class ScopeDBSink(BatchSink):
+    """Queue events for ScopeDB. Close the emitter before closing the client."""
+
     def __init__(
         self,
         client: Client,
@@ -23,6 +27,15 @@ class ScopeDBSink(BatchSink):
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
+        """Use a pyscopedb client and table name. Queue limits must be positive.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.scopedb import ScopeDBSink
+        >>> def record_upload(client):
+        ...     sink = ScopeDBSink(client, "events", max_queue_size=1024)
+        ...     with mtel.Emitter("uploads", sink=sink) as app:
+        ...         app.event("file.uploaded", size_bytes=4096)
+        """
         *prefix, name = validate_table(table).split(".")
         self._table = client.table(
             name,

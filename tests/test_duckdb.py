@@ -131,7 +131,8 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
 
     with duckdb.connect() as db:
         db.execute(SCHEMA)
-        bad = DuckDBSink(db, "missing_table")
+        db.execute("CREATE TABLE incomplete (name VARCHAR)")
+        bad = DuckDBSink(db, "incomplete")
         good = mtel.FilterSink.by_name(DuckDBSink(db), alternate)
         app = mtel.init("worker", sink=mtel.MultiSink(bad, mtel.TraceIdSink(good)))
         for index in range(6):
@@ -146,25 +147,24 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
         assert db.execute("SELECT count(*) FROM events").fetchone() == (4,)
 
 
-def test_unreported_failures_do_not_hide_application_errors():
-    with duckdb.connect() as db:
-        with mtel.Emitter("comments", sink=DuckDBSink(db)) as app:
-            app.event("comment.posted")
-        with (
-            pytest.raises(ValueError, match="application"),
-            mtel.Emitter("comments", sink=DuckDBSink(db)) as app,
-        ):
-            app.event("comment.posted")
-            raise ValueError("application")
+def test_closed_database_does_not_hide_application_errors():
+    db = duckdb.connect()
+    db.close()
+    with mtel.Emitter("comments", sink=DuckDBSink(db)) as app:
+        app.event("comment.posted")
+    with (
+        pytest.raises(ValueError, match="application"),
+        mtel.Emitter("comments", sink=DuckDBSink(db)) as app,
+    ):
+        app.event("comment.posted")
+        raise ValueError("application")
 
 
-def test_invalid_events_report_a_reason_without_body_data(capfd, caplog, monkeypatch):
+def test_invalid_events_report_a_reason_without_body_data(capfd, caplog):
     with duckdb.connect() as db:
         db.execute(SCHEMA)
         sink = DuckDBSink(db)
         app = mtel.init("comments", sink=sink)
-        logger = logging.getLogger("monotelemetry._database")
-        monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
         app.event("comment.posted", value=float("nan"), text="private data")
         message = capfd.readouterr().err
         assert "JSON encoding failed" in message and "private data" not in message
@@ -188,14 +188,16 @@ def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks(capfd):
         assert db.execute("SELECT name FROM events").fetchall() == [("file.uploaded",)]
 
 
-def test_default_emitter_is_released_when_its_sink_closes():
+def test_default_emitter_is_released_when_its_sink_closes(capfd):
     events = []
     handler = mtel.LoggingHandler()
     record = logging.makeLogRecord({"msg": "file ready"})
     with duckdb.connect() as db:
         db.execute(SCHEMA)
-        with mtel.init("uploads", sink=mtel.MultiSink(DuckDBSink(db), events.append)):
+        with mtel.init("uploads", sink=mtel.MultiSink(DuckDBSink(db), events.append)) as app:
             mtel.event("file.uploaded")
+        app.event("file.closed")
+        assert "emitter is closed" in capfd.readouterr().err
         handler.handle(record)
         mtel.event("file.orphaned")
         with mtel.init("indexer", sink=DuckDBSink(db)):
@@ -236,5 +238,3 @@ def test_shared_database_sink_stays_open_for_the_last_emitter(close_default_firs
             SELECT source.service_version FROM events WHERE name = 'file.uploaded'
         """).fetchone() == ("2.4.1",)
         assert not capfd.readouterr().err
-        last.event("file.closed")
-        assert "emitter is closed" in capfd.readouterr().err

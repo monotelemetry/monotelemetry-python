@@ -1,3 +1,5 @@
+"""Record application events with shared IDs and an explicit destination."""
+
 from typing import TYPE_CHECKING
 
 from ._core import (

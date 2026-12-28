@@ -239,13 +239,40 @@ def _encode(event: Event, resource: Resource | None):
 
 
 class OpenTelemetrySink:
+    """Export events to an OpenTelemetry log provider or processor."""
+
     def __init__(self, provider: LoggerProvider):
+        """Use an existing provider and its configured resource. The caller owns provider shutdown.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.opentelemetry import OpenTelemetrySink
+        >>> from opentelemetry.sdk.logs import LoggerProvider
+        >>> provider = LoggerProvider()
+        >>> sink = OpenTelemetrySink(provider)
+        >>> with mtel.Emitter(sink=sink) as app:
+        ...     app.event("file.uploaded")
+        >>> provider.shutdown()
+        """
         self._provider = provider
         self._resource: Resource | None = provider.resource
         self._processor: LogRecordProcessor | None = None
 
     @classmethod
     def from_processor(cls, processor: LogRecordProcessor) -> "OpenTelemetrySink":
+        """Derive log resources from event source fields. Shut down the processor after closing the emitter.
+
+        >>> import monotelemetry as mtel
+        >>> from monotelemetry.opentelemetry import OpenTelemetrySink
+        >>> from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+        >>> exporter = InMemoryLogRecordExporter()
+        >>> processor = SimpleLogRecordProcessor(exporter)
+        >>> sink = OpenTelemetrySink.from_processor(processor)
+        >>> with mtel.Emitter("uploads", sink=sink) as app:
+        ...     app.event("file.uploaded")
+        >>> len(exporter.get_finished_logs())
+        1
+        >>> processor.shutdown()
+        """
         provider = LoggerProvider(resource=Resource({}), shutdown_on_exit=False)
         provider.add_log_record_processor(processor)
         sink = cls(provider)
@@ -254,13 +281,45 @@ class OpenTelemetrySink:
         return sink
 
     def flush(self) -> None:
+        """Force a processor flush. For an external provider, call its force_flush method directly.
+
+        >>> from monotelemetry.opentelemetry import OpenTelemetrySink
+        >>> from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+        >>> exporter = InMemoryLogRecordExporter()
+        >>> processor = SimpleLogRecordProcessor(exporter)
+        >>> sink = OpenTelemetrySink.from_processor(processor)
+        >>> sink.flush()
+        >>> processor.shutdown()
+        """
         if self._processor is not None and not self._processor.force_flush():
             _warn("OpenTelemetrySink could not flush pending logs")
 
     def enabled(self, name: str) -> bool:
+        """Accept events unless OpenTelemetry has suppressed instrumentation.
+
+        >>> from monotelemetry.opentelemetry import OpenTelemetrySink
+        >>> from opentelemetry.sdk.logs import LoggerProvider
+        >>> provider = LoggerProvider()
+        >>> sink = OpenTelemetrySink(provider)
+        >>> sink.enabled("file.uploaded")
+        True
+        >>> provider.shutdown()
+        """
         return not get_value(_SUPPRESS_INSTRUMENTATION_KEY)
 
     def __call__(self, event: Event) -> None:
+        """Convert one record and emit it through the configured logger.
+
+        >>> import monotelemetry as mtel
+        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
+        ...                     body={}, source={}, context={})
+        >>> from monotelemetry.opentelemetry import OpenTelemetrySink
+        >>> from opentelemetry.sdk.logs import LoggerProvider
+        >>> provider = LoggerProvider()
+        >>> sink = OpenTelemetrySink(provider)
+        >>> sink(record)
+        >>> provider.shutdown()
+        """
         if not self.enabled(event["name"]):
             return
         entry, scope = _encode(event, self._resource)

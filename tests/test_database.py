@@ -1,84 +1,81 @@
+import json
 from threading import Event
+from unittest.mock import MagicMock, Mock
 
 import pytest
-from psycopg.errors import DeadlockDetected
+from google.cloud.bigquery import Client
+from psycopg import Connection
+from psycopg.errors import DeadlockDetected, SerializationFailure
 
-from monotelemetry._database import BatchSink
+import monotelemetry as mtel
+from monotelemetry.bigquery import BigQuerySink
 from monotelemetry.postgres import PostgresSink
-
-
-def record(n=1):
-    return {"name": "saved", "body": {"n": n}, "source": {}, "context": {}, "time": "t"}
 
 
 def test_slow_writer_bounds_bytes_and_releases_capacity(capfd):
     written = []
     started, resume = Event(), Event()
 
-    class Slow(BatchSink):
-        def _write(self, rows):
-            started.set()
-            assert resume.wait(5)
-            written.extend(rows)
+    def insert(table, rows, **kwargs):
+        started.set()
+        if not resume.wait(5):
+            raise TimeoutError
+        written.extend(json.loads(row["body"])["n"] for row in rows)
+        return []
 
-    sink = Slow(max_buffered_bytes=100)
-    try:
-        sink(record())
-        assert started.wait(5)
-        sink(record())
-        sink(record("x" * 101))
-        resume.set()
-        sink.flush()
-        sink(record(2))
-    finally:
-        resume.set()
-        sink.close()
-    sink(record())
-    assert len(written) == 2
-    assert '"n":1' in written[0] and '"n":2' in written[1]
+    client = Mock(spec=Client)
+    client.insert_rows_json.side_effect = insert
+    sink = BigQuerySink(client, "demo.app.events", max_buffered_bytes=512)
+    with mtel.Emitter("files", sink=sink) as app:
+        app.event("saved", n=1, data="x" * 200)
+        try:
+            assert started.wait(5)
+            app.event("saved", n=2, data="x" * 200)
+            app.event("saved", n=3, data="x" * 512)
+        finally:
+            resume.set()
+        app.flush()
+        app.event("saved", n=4, data="x" * 200)
+    sink(mtel.Event(time="2026-01-01T00:00:00Z", name="late", body={}, source={}, context={}))
+    assert written == [1, 4]
     message = capfd.readouterr().err
     assert "queue is full (byte limit)" in message
     assert "oversized event" in message
     assert "sink is closed" in message
 
 
-@pytest.mark.parametrize("error,calls", [(DeadlockDetected, 3), (TimeoutError, 1)])
-def test_only_confirmed_rollbacks_are_retried(error, calls, capfd):
-    attempts = []
-
-    class Writer(BatchSink):
-        _retryable = PostgresSink._retryable
-
-        def _write(self, rows):
-            attempts.append(rows)
-            if len(attempts) < 3:
-                raise error("private data")
-
-    sink = Writer()
-    sink(record())
-    sink(record(2))
-    sink.close()
-    assert len(attempts) == calls
+@pytest.mark.parametrize("error", [DeadlockDetected, SerializationFailure, TimeoutError])
+def test_only_confirmed_rollbacks_are_retried(error, capfd):
+    db = MagicMock(spec=Connection)
+    cursor = db.cursor.return_value.__enter__.return_value
+    cursor.rowcount = 2
+    cursor.execute.side_effect = [error("private data"), error("private data"), None]
+    with mtel.Emitter("files", sink=PostgresSink(db)) as app:
+        app.event("saved", n=1)
+        app.event("saved", n=2)
     message = capfd.readouterr().err
     if error is TimeoutError:
+        assert cursor.execute.call_count == 1
         assert "write timed out" in message and "batch size: 2" in message
         assert "private data" not in message
     else:
+        assert cursor.execute.call_count == 3
         assert not message
+    for call in cursor.execute.call_args_list:
+        rows = json.loads(call.args[1][0])
+        assert [row["body"]["n"] for row in rows] == [1, 2]
 
 
 def test_repeated_write_failure_reports_once_across_batch_sizes(capfd):
-    class Offline(BatchSink):
-        def _write(self, rows):
-            raise ConnectionRefusedError("private data")
-
-    sink = Offline()
-    sink(record())
-    sink.flush()
-    sink(record())
-    sink(record(2))
-    sink.close()
+    client = Mock(spec=Client)
+    client.insert_rows_json.side_effect = ConnectionRefusedError("private data")
+    with mtel.Emitter("files", sink=BigQuerySink(client, "demo.app.events")) as app:
+        app.event("saved", n=1)
+        app.flush()
+        app.event("saved", n=2)
+        app.event("saved", n=3)
+    assert [len(call.args[1]) for call in client.insert_rows_json.call_args_list] == [1, 2]
     message = capfd.readouterr().err
-    assert message.count("Offline batch write failed") == 1
+    assert message.count("BigQuerySink batch write failed") == 1
     assert "connection refused" in message and "batch size: 1" in message
     assert "private data" not in message

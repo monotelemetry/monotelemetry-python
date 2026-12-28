@@ -44,10 +44,36 @@ def _body(span, identity) -> dict[str, object]:
 
 
 class SpanEventProcessor(SpanProcessor):
+    """Capture completed OpenTelemetry spans and their events using the emitter active at span start."""
+
     def __init__(self):
+        """Register one processor on a tracer provider.
+
+        >>> from opentelemetry.sdk.trace import TracerProvider
+        >>> from monotelemetry.opentelemetry import SpanEventProcessor
+        >>> provider = TracerProvider()
+        >>> provider.add_span_processor(SpanEventProcessor())
+        >>> provider.shutdown()
+        """
         self._contexts = {}
 
     def on_start(self, span, parent_context=None):
+        """Save the emitter and context for later delivery when a span starts.
+
+        >>> import monotelemetry as mtel
+        >>> from opentelemetry.sdk.trace import TracerProvider
+        >>> events = []
+        >>> from monotelemetry.opentelemetry import SpanEventProcessor
+        >>> provider = TracerProvider()
+        >>> provider.add_span_processor(SpanEventProcessor())
+        >>> with mtel.init("uploads", sink=events.append):
+        ...     with mtel.scope(file_id="F42"):
+        ...         span = provider.get_tracer("uploads").start_span("index")
+        ...     span.end()
+        >>> events[0]["context"]["file_id"]
+        'F42'
+        >>> provider.shutdown()
+        """
         emitter = _current_emitter()
         if emitter is None or _suppressed():
             return
@@ -61,6 +87,21 @@ class SpanEventProcessor(SpanProcessor):
         )
 
     def on_end(self, span):
+        """Emit the start, span events and end together when the span finishes.
+
+        >>> import monotelemetry as mtel
+        >>> from opentelemetry.sdk.trace import TracerProvider
+        >>> events = []
+        >>> from monotelemetry.opentelemetry import SpanEventProcessor
+        >>> provider = TracerProvider()
+        >>> provider.add_span_processor(SpanEventProcessor())
+        >>> with mtel.init("uploads", sink=events.append):
+        ...     with provider.get_tracer("uploads").start_as_current_span("index") as span:
+        ...         span.add_event("file.indexed")
+        >>> [e["name"] for e in events]
+        ['span.started', 'file.indexed', 'span.ended']
+        >>> provider.shutdown()
+        """
         identity = span.get_span_context()
         if identity is None:
             return
@@ -109,4 +150,12 @@ class SpanEventProcessor(SpanProcessor):
             )
 
     def shutdown(self):
+        """Discard state for unfinished spans when the provider shuts down.
+
+        >>> from opentelemetry.sdk.trace import TracerProvider
+        >>> from monotelemetry.opentelemetry import SpanEventProcessor
+        >>> provider = TracerProvider()
+        >>> provider.add_span_processor(SpanEventProcessor())
+        >>> provider.shutdown()
+        """
         self._contexts.clear()

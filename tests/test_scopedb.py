@@ -100,8 +100,16 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(capfd, 
     assert "test-only" not in caplog.text
 
 
-@pytest.mark.parametrize("capacity", [3, 2048])
-def test_scopedb_slow_server_and_bounded_queue(capfd, capacity, caplog):
+def test_scopedb_slow_server_and_bounded_queue(capfd, caplog):
+    for capacity in (3, 2048):
+        exercise_bounded_queue(capacity)
+    message = capfd.readouterr().err
+    assert message.count("timed out waiting for pending writes") == 1
+    assert message.count("queue is full") == 1
+    assert "ScopeDBSink" not in caplog.text
+
+
+def exercise_bounded_queue(capacity):
     started = Event()
     release = Event()
     received = []
@@ -120,14 +128,11 @@ def test_scopedb_slow_server_and_bounded_queue(capfd, capacity, caplog):
             try:
                 assert started.wait(3)
                 sink.flush(timeout_millis=1)
-                assert "timed out" in capfd.readouterr().err
                 for index in range(1, capacity + 2):
                     mtel.event("queued", index=index)
             finally:
                 release.set()
             app.flush()
-            assert "queue is full" in capfd.readouterr().err
-            assert "ScopeDBSink" not in caplog.text
             assert received == list(range(capacity + 1))
             mtel.event("recovered", index=capacity + 2)
             app.flush()
