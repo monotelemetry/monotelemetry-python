@@ -1,14 +1,10 @@
 """Write event batches to ScopeDB. Create the table before recording."""
 
 import json
-import sys
+
+from pyscopedb import Client
 
 from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink, validate_table
-
-if sys.version_info < (3, 11):
-    raise ImportError("pyscopedb requires Python 3.11 or newer")
-else:
-    from pyscopedb import Client
 
 
 def _integer(value: str) -> int | str:

@@ -1,21 +1,14 @@
 import gzip
 import json
-import sys
 from contextlib import contextmanager
 from importlib.resources import files
 from threading import Event
 
 import httpx
-import pytest
+from pyscopedb import Client
 
 import monotelemetry as mtel
-
-if sys.version_info < (3, 11):
-    pytest.skip("pyscopedb requires Python 3.11 or newer", allow_module_level=True)
-else:
-    from pyscopedb import Client
-
-    from monotelemetry.scopedb import ScopeDBSink
+from monotelemetry.scopedb import ScopeDBSink
 
 
 @contextmanager

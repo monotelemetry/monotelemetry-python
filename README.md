@@ -6,7 +6,7 @@ MonoTelemetry is an open event format. The Python SDK records what happens in yo
 
 ## Record related events
 
-Use Python 3.10 or later. Install the SDK in a virtual environment.
+Use Python 3.11 or later. Install the SDK in a virtual environment.
 
 ```sh
 python -m pip install monotelemetry
