@@ -18,7 +18,7 @@ def _label(value: str) -> str:
 def _field(key: str, value: Any, color: bool) -> str:
     try:
         text = _dumps(value, ensure_ascii=False)
-    except (ValueError, TypeError, RecursionError):
+    except (ValueError, TypeError):
         _warn("TerminalSink could not serialize a field, using null")
         text = "null"
     label = _label(key) + "="

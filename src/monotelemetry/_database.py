@@ -104,6 +104,17 @@ class BatchSink:
 
     def _run(self) -> None:
         _delivering.set(True)
+        try:
+            self._write_batches()
+        finally:
+            with self._condition:
+                self._closed = True
+                self._pending.clear()
+                self._buffered = 0
+                self._finished = self._submitted
+                self._condition.notify_all()
+
+    def _write_batches(self) -> None:
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._pending or self._closed)

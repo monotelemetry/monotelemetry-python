@@ -248,6 +248,66 @@ def test_failing_sink_does_not_mutate_or_interrupt_siblings():
     assert captured[0]["body"] == {"ids": [1]}
 
 
+@pytest.mark.parametrize(
+    "error", [RecursionError, KeyboardInterrupt, SystemExit, asyncio.CancelledError]
+)
+def test_sink_propagates_control_flow_and_restores_delivery(error, monkeypatch):
+    captured = []
+
+    def fail(event):
+        if event["name"] != "saved":
+            raise error
+
+    logger = logging.getLogger("worker")
+    monkeypatch.setattr(logger, "handlers", [mtel.LoggingHandler()])
+    monkeypatch.setattr(logger, "propagate", False)
+    with mtel.Emitter(sink=mtel.MultiSink(fail, captured.append)) as app, app.scope():
+        with pytest.raises(error):
+            mtel.event("failed")
+        with pytest.raises(error):
+            logger.warning("retry")
+        mtel.event("saved")
+    assert [row["name"] for row in captured] == ["saved"]
+
+
+def test_recursion_error_escapes_filters_and_cleanup():
+    class Sink:
+        def __call__(self, event):
+            pytest.fail("the filter should run first")
+
+        def flush(self):
+            raise RecursionError("flush")
+
+        def close(self):
+            raise RecursionError("close")
+
+    def accept(name):
+        raise RecursionError("filter")
+
+    sink = mtel.MultiSink(mtel.FilterSink.by_name(Sink(), accept))
+    app = mtel.Emitter(sink=sink)
+    with pytest.raises(RecursionError, match="filter"):
+        sink.enabled("saved")
+    with pytest.raises(RecursionError, match="filter"):
+        app.event("saved")
+    with pytest.raises(RecursionError, match="flush"):
+        app.flush()
+    with pytest.raises(RecursionError, match="close"):
+        app.close()
+
+
+def test_terminal_propagates_recursion_during_field_formatting():
+    class Label:
+        def __str__(self):
+            raise RecursionError("label")
+
+    with (
+        mtel.Emitter(sink=mtel.TerminalSink()) as app,
+        pytest.raises(RecursionError, match="label"),
+    ):
+        app.event("saved", label=Label())
+
+
 def test_broken_filter_preserves_other_outputs(monkeypatch, caplog):
     def broken(*args):
         raise RuntimeError("offline")

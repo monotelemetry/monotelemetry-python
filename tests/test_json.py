@@ -94,6 +94,18 @@ def test_json_sink_isolates_failures_and_recovers(capfd):
     assert "private" not in stderr
 
 
+def test_json_sink_rejects_cycles_but_allows_repeated_objects(capfd):
+    output = StringIO()
+    cycle = []
+    cycle.append(cycle)
+    shared = {"page": 1}
+    with mtel.Emitter(sink=mtel.JSONSink(output)) as app:
+        app.event("invalid", details=cycle)
+        app.event("file.indexed", details=[shared, shared])
+    assert "JSON encoding failed (ValueError)" in capfd.readouterr().err
+    assert json.loads(output.getvalue())["body"]["details"] == [shared, shared]
+
+
 def test_nonfinite_numbers_do_not_repeat_field_conversion():
     class Label:
         def __init__(self):

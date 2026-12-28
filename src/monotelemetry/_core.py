@@ -107,14 +107,14 @@ class _Isolate:
 
     def __exit__(self, exc_type, exc, traceback) -> bool:
         try:
-            if not isinstance(exc, Exception):
+            if not isinstance(exc, Exception) or isinstance(exc, RecursionError):
                 return False
             output = self.output.func if isinstance(self.output, partial) else self.output
             if isinstance(output, MethodType):
                 output = output.__self__
             name = output.__name__ if isinstance(output, FunctionType) else type(output).__name__
             reason = type(exc).__name__
-            with suppress(Exception):
+            try:
                 status = getattr(exc, "http_status", None)
                 sqlstate = getattr(exc, "sqlstate", None)
                 if self.batch_size and sqlstate in ("40001", "40P01"):
@@ -129,6 +129,9 @@ class _Isolate:
                     reason = "write timed out"
                 elif isinstance(exc, ConnectionRefusedError):
                     reason = "connection refused"
+            except Exception as error:
+                if isinstance(error, RecursionError):
+                    raise
             _warn(f"{name} {self.action} ({reason})", self.batch_size)
             return True
         finally:
@@ -188,9 +191,12 @@ class MultiSink:
         >>> sink.enabled("file.uploaded")
         True
         """
-        with suppress(Exception):
+        try:
             return any(_enabled(sink, name) for sink in self._sinks)
-        return True
+        except Exception as error:
+            if isinstance(error, RecursionError):
+                raise
+            return True
 
     def _select(self, name: str) -> Sink | None:
         selected = []

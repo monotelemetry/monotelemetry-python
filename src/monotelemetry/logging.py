@@ -73,5 +73,7 @@ class LoggingHandler(logging.Handler):
                 int(record.created * 1_000_000_000),
                 span=_current_span(),
             )
+        except RecursionError:
+            raise
         except Exception:
             _warn("LoggingHandler could not capture a log record")
