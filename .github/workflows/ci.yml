@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -26,6 +27,39 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.11', '3.12', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --all-extras
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync python scripts/check_docs.py
+      - run: uv run --no-sync pytest -q
+      - run: uv build --no-sources
+      - name: Run the README example with the installed wheel
+        run: |
+          uv venv "$RUNNER_TEMP/consumer"
+          python="$RUNNER_TEMP/consumer/bin/python"
+          uv pip install --python "$python" dist/*.whl
+          awk '/^```python$/ { code = 1; next } code && /^```/ { exit } code' README.md > "$RUNNER_TEMP/main.py"
+          cd "$RUNNER_TEMP"
+          "$python" -I main.py 2>&1 | tee events
+          grep -F 'file.uploaded' events | grep -Fq 'file_id="F42"'
+          grep -F 'file.indexed' events | grep -Fq 'file_id="F42"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.ref_type == 'tag' && matrix.python == '3.12'
+        with:
+          name: python-package
+          path: dist/
+          if-no-files-found: error
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16
@@ -58,14 +92,11 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
-          python-version: ${{ matrix.python }}
+          python-version: '3.12'
       - run: uv sync --all-extras
-      - run: uv run --no-sync ruff check .
-      - run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync python scripts/check_docs.py
       - name: Apply the BigQuery schema
         run: |
           jq -Rs '{query: ., useLegacySql: false, defaultDataset: {projectId: "mtel-local", datasetId: "telemetry"}}' src/monotelemetry/schemas/bigquery/schema.sql |
-            curl --fail-with-body --silent --show-error --json @- "$MTEL_BIGQUERY_EMULATOR/bigquery/v2/projects/mtel-local/queries"
-      - run: uv run --no-sync pytest -q
-      - run: uv build --no-sources
+            curl --retry 5 --retry-connrefused --fail-with-body --silent --show-error --json @- "$MTEL_BIGQUERY_EMULATOR/bigquery/v2/projects/mtel-local/queries" |
+            jq -e '.jobComplete and (.errors == null)'
+      - run: uv run --no-sync pytest -q tests/test_{bigquery,clickhouse,postgres}.py
