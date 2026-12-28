@@ -6,7 +6,7 @@ MonoTelemetry is an open event format. The Python SDK records what happens in yo
 
 ## Record related events
 
-Use Python 3.10 or later. Install the SDK in a virtual environment.
+Use Python 3.11 or later. Install the SDK in a virtual environment.
 
 ```sh
 python -m pip install monotelemetry
@@ -17,17 +17,17 @@ Save this as `main.py`.
 ```python
 import monotelemetry as mtel
 
-sink = mtel.TerminalSink(show_source=True)
+sink = mtel.TerminalSink()
 with mtel.init("uploads", sink=sink):
     with mtel.scope(project_id="P7", file_id="F42"):
         mtel.event("file.uploaded", size_bytes=4096)
         mtel.event("file.indexed", page_count=3)
 ```
 
-Run `python main.py`. Look for `file.uploaded` and `file.indexed` in the terminal. Both lines should include `service="uploads"`, `project_id="P7"` and `file_id="F42"`.
+Run `python main.py`. Look for `file.uploaded` and `file.indexed` in the terminal. Both lines should include `context.project_id="P7"` and `context.file_id="F42"`.
 
 - **Body** describes one occurrence. Only the upload records `size_bytes` and only indexing records `page_count`.
-- **Source** describes where the event came from. The emitter supplies `service`.
+- **Source** describes where the event came from. The emitter supplies `service`. The terminal hides source fields by default.
 - **Context** carries the IDs shared by both events. A `with mtel.scope(...)` block inherits the active IDs on entry and restores the previous values on exit.
 
 ## Carry IDs into an asyncio task
@@ -56,11 +56,13 @@ with mtel.init("uploads", sink=mtel.TerminalSink()):
     asyncio.run(main())
 ```
 
-Run `python main.py` again. Both events should still carry `project_id="P7"` and `file_id="F42"`.
+Run `python main.py` again. Both events should still carry `context.project_id="P7"` and `context.file_id="F42"`.
 
 ## Choose a destination
 
-Pass a sink to `mtel.init` at startup. `TerminalSink` writes to standard error. To store events, [install the database extra and create the table](https://monotelemetry.io/docs/sdk/python#database-sinks).
+Pass a sink to `mtel.init` at startup. `TerminalSink` writes a summary to standard error. Use `mtel.JSONSink()` for [JSON Lines](https://monotelemetry.io/docs/sdk/python#json-lines) on standard output.
+
+To store events, [install the database extra and create the table](https://monotelemetry.io/docs/sdk/python#database-sinks).
 
 The `with mtel.init(...)` block drains pending writes on exit. In a service, keep the returned emitter and call `app.close()` after active tasks finish and before closing the database client. Use `app.flush()` when more events will follow. Delivery failures go to standard error.
 

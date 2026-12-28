@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -314,10 +315,10 @@ def test_multiple_sinks_report_errors_directly_without_logging(capfd, caplog):
     app.close()
 
 
-def test_terminal_distinguishes_domain_fields_and_log_levels(capsys):
+def test_terminal_keeps_context_distinct_and_preserves_log_fields(capsys):
     sink = mtel.TerminalSink(color=False)
     with mtel.Emitter("comments", sink=sink) as app, app.scope(post_id="P42"):
-        mtel.event("comment.posted", level="user", note="a\nb")
+        mtel.event("comment.posted", post_id="local", note="a\nb")
         mtel.LoggingHandler().emit(
             logging.makeLogRecord(
                 {
@@ -331,9 +332,12 @@ def test_terminal_distinguishes_domain_fields_and_log_levels(capsys):
     captured = capsys.readouterr()
     assert not captured.out
     event, log = captured.err.splitlines()
-    assert ' EVENT comment.posted level="user" note="a\\nb"' in event
-    assert 'post_id="P42"' in event and "service=" not in event
-    assert ' WARN  log message="delayed"' in log and "levelname=" not in log
+    time, fields = event.split(" ", 1)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", time)
+    assert fields == 'comment.posted post_id="local" note="a\\nb" context.post_id="P42"'
+    assert log.split(" ", 1)[1] == (
+        'log message="delayed" levelname="WARNING" levelno=30 context.post_id="P42"'
+    )
 
 
 def test_terminal_lines_from_concurrent_publishers(capsys):
@@ -353,6 +357,6 @@ def test_terminal_lines_from_concurrent_publishers(capsys):
     rows = capsys.readouterr().err.splitlines()
     assert len(rows) == 64
     for row in rows:
-        idx = int(row.split('comment_id="C')[1].rstrip('"'))
+        idx = int(row.split('context.comment_id="C')[1].rstrip('"'))
         assert f'author="{UUID(int=idx)}" weight="0.125"' in row
-        assert 'service="comments"' in row
+        assert 'source.service="comments"' in row

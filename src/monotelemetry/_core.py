@@ -6,11 +6,11 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
-from datetime import datetime, timezone
-from functools import partial
+from datetime import UTC, datetime
+from functools import partial, wraps
 from time import monotonic, time_ns
 from types import FunctionType, MethodType, TracebackType
-from typing import Any, NamedTuple, TypedDict
+from typing import Any, NamedTuple, TypedDict, TypeVar, cast, overload
 from weakref import WeakSet
 
 
@@ -37,7 +37,7 @@ class Event(TypedDict):
 
 
 def add_context(event: Event, key: str, value: str) -> Event:
-    """Return a record with a missing context field filled. Existing values win.
+    """Fill a missing, non-empty context key. Existing values win.
 
     >>> import monotelemetry as mtel
     >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
@@ -47,7 +47,7 @@ def add_context(event: Event, key: str, value: str) -> Event:
     ({'file_id': 'F42'}, {})
     """
     fields = event["context"]
-    if key in fields:
+    if key == "" or key in fields:
         return event
     if not isinstance(key, str) or not isinstance(value, str):
         raise TypeError("Context keys and values must be strings")
@@ -357,6 +357,9 @@ class Emitter(AbstractContextManager["Emitter"]):
     def __init__(self, /, service: str | None = None, *, sink: Sink, **source: Any):
         """Create an independent emitter. Extra keyword arguments become source fields.
 
+        A custom sink should treat the event as read-only and copy any nested data
+        it needs after returning.
+
         >>> import monotelemetry as mtel
         >>> events = []
         >>> app = mtel.Emitter("uploads", sink=events.append, region="eu")
@@ -516,20 +519,115 @@ def _activate(
         _active.reset(token)
 
 
-def scope(**fields: str) -> AbstractContextManager[None]:
-    """Overlay string fields on entry. Nested scopes may shadow keys and restore them on exit.
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+class _Scope(AbstractContextManager[None]):
+    def __init__(self, fields: dict[str, str]):
+        self._fields = fields
+        self._manager = _activate(fields, inherit=True)
+
+    def __enter__(self) -> None:
+        self._manager.__enter__()
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self._manager.__exit__(exc_type, exc, traceback)
+
+    def __call__(self, func: _F) -> _F:
+        return _scoped((), self._fields, func)
+
+
+@overload
+def scope(**fields: str) -> _Scope: ...
+
+
+@overload
+def scope(name: str, /, *names: str, **fields: str) -> Callable[[_F], _F]: ...
+
+
+def scope(*names: str, **fields: str) -> _Scope | Callable[[_F], _F]:
+    """Bind string fields for a block or a function and restore the caller's context on exit.
+
+    Keyword arguments supply literal values. A decorator can also name parameters
+    to bind when the sync or async function runs. A literal wins if both supply
+    the same key. Empty keys are ignored. Unknown parameter names fail at
+    decoration time. Use a with block for generators.
 
     >>> import monotelemetry as mtel
-    >>> with mtel.scope(file_id="F42"):
-    ...     with mtel.scope(file_id="F43"):
+    >>> @mtel.scope("file_id", channel="api")
+    ... def index(file_id, pages):
+    ...     mtel.event("file.indexed", page_count=pages)
+    >>> events = []
+    >>> with mtel.Emitter("indexer", sink=events.append) as app, app.scope():
+    ...     with mtel.scope(project_id="P7", file_id="outer"):
+    ...         index("F42", pages=3)
     ...         print(mtel.context()["file_id"])
-    ...     print(mtel.context()["file_id"])
-    F43
-    F42
+    outer
+    >>> events[0]["context"]
+    {'project_id': 'P7', 'file_id': 'F42', 'channel': 'api'}
     """
+    fields.pop("", None)
+    _check_fields(fields)
+    if not names:
+        return _Scope(fields)
+    if any(not isinstance(name, str) for name in names):
+        raise TypeError("Parameter names must be strings")
+    return partial(_scoped, names, fields)
+
+
+def _check_fields(fields: dict[str, str]) -> None:
     if any(not isinstance(value, str) for value in fields.values()):
         raise TypeError("Context values must be strings")
-    return _activate(fields, inherit=True)
+
+
+def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
+    import inspect
+
+    if inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func):
+        raise TypeError("Use an explicit scope around generator iteration")
+    sig = None
+    defaults = {}
+    if names:
+        if sys.version_info >= (3, 14):
+            from annotationlib import Format
+
+            sig = inspect.signature(func, annotation_format=Format.STRING)
+        else:
+            sig = inspect.signature(func)
+        for name in names:
+            if name == "":
+                continue
+            param = sig.parameters.get(name)
+            if param is None:
+                raise TypeError(f"Unknown parameter {name!r}")
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                raise TypeError(f"Cannot bind variadic parameter {name!r} as a context string")
+            defaults[name] = param.default
+
+    def scope_for(args, kwargs):
+        if sig is None:
+            return _activate(fields, inherit=True)
+        bound = sig.bind(*args, **kwargs).arguments
+        values = {name: bound.get(name, default) for name, default in defaults.items()}
+        values.update(fields)
+        _check_fields(values)
+        return _activate(values, inherit=True)
+
+    if inspect.iscoroutinefunction(func):
+
+        @wraps(func)
+        async def run_async(*args, **kwargs):
+            with scope_for(args, kwargs):
+                return await func(*args, **kwargs)
+
+        return cast(_F, run_async)
+
+    @wraps(func)
+    def run(*args, **kwargs):
+        with scope_for(args, kwargs):
+            return func(*args, **kwargs)
+
+    return cast(_F, run)
 
 
 def event(name: str, /, **body: Any) -> None:
@@ -593,7 +691,7 @@ def _emit(
         seconds, nanos = divmod(
             origin.observed_ns if timestamp_ns is None else timestamp_ns, 1_000_000_000
         )
-        instant = datetime.fromtimestamp(seconds, timezone.utc)
+        instant = datetime.fromtimestamp(seconds, UTC)
         timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
         if fields is None:
             fields = context()

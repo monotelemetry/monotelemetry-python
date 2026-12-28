@@ -1,12 +1,11 @@
 import atexit
-import json
 import re
 from collections import deque
-from contextlib import suppress
 from threading import Condition, Thread
 from time import sleep
 
 from ._core import Event, _delivering, _Isolate, _warn
+from ._json import _encode_event
 
 _BATCH_SIZE = 256
 DEFAULT_QUEUE_SIZE = 8192
@@ -73,18 +72,8 @@ class BatchSink:
         ('file.uploaded',)
         >>> db.close()
         """
-        row = None
-        with suppress(Exception):
-            canonical = {
-                "time": event["time"],
-                "name": event["name"],
-                "body": event["body"],
-                "source": event["source"],
-                "context": event["context"],
-            }
-            row = json.dumps(canonical, default=str, allow_nan=False, separators=(",", ":"))
+        row = _encode_event(event, self)
         if row is None:
-            _warn(f"{type(self).__name__} dropped an event because JSON encoding failed")
             return
         size = len(row) + 1
         if size > self._max_buffered_bytes:

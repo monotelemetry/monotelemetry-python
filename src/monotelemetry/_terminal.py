@@ -2,20 +2,19 @@ import json
 import os
 import sys
 import threading
+from datetime import UTC, datetime
 from typing import Any
 
 from ._core import Event, _warn
-from .logging import _LogBody
 
 _lock = threading.Lock()
-_colors = {"ERROR": 31, "WARN": 33, "INFO": 32, "DEBUG": 35, "TRACE": 90, "CRITICAL": 31}
 
 
 def _label(value: str) -> str:
     return json.dumps(str(value), ensure_ascii=False)[1:-1]
 
 
-def _field(key: str, value: Any) -> str:
+def _field(key: str, value: Any, color: bool) -> str:
     try:
         text = json.dumps(
             value, ensure_ascii=False, default=str, allow_nan=False, separators=(",", ":")
@@ -23,14 +22,17 @@ def _field(key: str, value: Any) -> str:
     except (ValueError, TypeError, RecursionError):
         _warn("TerminalSink could not serialize a field, using null")
         text = "null"
-    return f"{_label(key)}={text}"
+    label = _label(key) + "="
+    if color:
+        label = f"\x1b[2m{label}\x1b[0m"
+    return label + text
 
 
 class TerminalSink:
-    """Print one human-readable line per event to standard error."""
+    """Print UTC time, event name, body and context.* fields to standard error."""
 
     def __init__(self, *, color: bool | None = None, show_source: bool = False):
-        """Choose source visibility and color. By default color follows the terminal and NO_COLOR.
+        """Enable show_source to include source.* fields. Color follows the terminal and NO_COLOR.
 
         >>> import monotelemetry as mtel
         >>> sink = mtel.TerminalSink(show_source=True, color=False)
@@ -53,29 +55,20 @@ class TerminalSink:
         >>> "file.uploaded" in output.getvalue()
         True
         """
-        body = record["body"]
-        label = "EVENT"
-        if isinstance(body, _LogBody):
-            level = body.overrides.get("levelname", body.get("levelname"))
-            if level:
-                label = "WARN" if level == "WARNING" else _label(level)
-        tag = f"{label:5}"
+        timestamp = datetime.fromisoformat(record["time"]).astimezone(UTC)
+        time = timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        name = _label(record["name"])
         if self.color:
-            tag = f"\x1b[{_colors.get(label, 36)}m{tag}\x1b[0m"
-        parts = [record["time"], tag, _label(record["name"])]
-        for key, value in body.items():
-            if (
-                isinstance(body, _LogBody)
-                and key in ("levelname", "levelno")
-                and key in body.generated
-            ):
-                continue
-            parts.append(_field(key, value))
-        for key, value in record["source"].items():
-            if self.show_source or key in ("component", "code_location"):
-                parts.append(_field(key, value))
+            time = f"\x1b[2m{time}\x1b[0m"
+            name = f"\x1b[1;32m{name}\x1b[0m"
+        parts = [time, name]
+        for key, value in record["body"].items():
+            parts.append(_field(key, value, self.color))
+        if self.show_source:
+            for key, value in record["source"].items():
+                parts.append(_field(f"source.{key}", value, self.color))
         for key, value in record["context"].items():
-            parts.append(_field(key, value))
+            parts.append(_field(f"context.{key}", value, self.color))
         line = " ".join(parts) + "\n"
         with _lock:
             sys.stderr.write(line)

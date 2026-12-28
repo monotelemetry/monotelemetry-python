@@ -7,7 +7,7 @@ name = "monotelemetry"
 version = "0.0.1"
 description = "Record domain events with scoped context in Python."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 
@@ -27,7 +27,7 @@ otlp = [
     "opentelemetry-exporter-otlp-proto-http>=1.45.2,!=1.46.0,<2",
 ]
 postgres = ["psycopg[binary,pool]>=3.2,<4"]
-scopedb = ["pyscopedb>=0.1,<0.2; python_version >= '3.11'"]
+scopedb = ["pyscopedb>=0.1,<0.2"]
 snowflake = ["snowflake-connector-python>=4,<6"]
 
 [dependency-groups]

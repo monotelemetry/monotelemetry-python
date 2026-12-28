@@ -12,8 +12,6 @@ def public_modules():
     for module in pkgutil.walk_packages(monotelemetry.__path__, monotelemetry.__name__ + "."):
         if any(part.startswith("_") for part in module.name.split(".")):
             continue
-        if module.name == "monotelemetry.scopedb" and sys.version_info < (3, 11):
-            continue
         yield import_module(module.name)
 
 
