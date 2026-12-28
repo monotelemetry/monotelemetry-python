@@ -28,10 +28,10 @@ def _field(key: str, value: Any, color: bool) -> str:
 
 
 class TerminalSink:
-    """Print UTC time, event name, body and context.* fields to standard error."""
+    """Print UTC time, event name, body and context fields to standard error."""
 
     def __init__(self, *, color: bool | None = None, show_source: bool = False):
-        """Enable show_source to include source.* fields. Color follows the terminal and NO_COLOR.
+        """Enable show_source to include source fields. Color follows the terminal and NO_COLOR.
 
         >>> import monotelemetry as mtel
         >>> sink = mtel.TerminalSink(show_source=True, color=False)
@@ -65,9 +65,9 @@ class TerminalSink:
             parts.append(_field(key, value, self.color))
         if self.show_source:
             for key, value in record["source"].items():
-                parts.append(_field(f"source.{key}", value, self.color))
+                parts.append(_field(key, value, self.color))
         for key, value in record["context"].items():
-            parts.append(_field(f"context.{key}", value, self.color))
+            parts.append(_field(key, value, self.color))
         line = " ".join(parts) + "\n"
         with _lock:
             sys.stderr.write(line)
