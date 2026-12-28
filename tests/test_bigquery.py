@@ -54,3 +54,19 @@ def test_emulator():
         (row,) = db.query(sql, timeout=5).result(timeout=5)
         assert row[0].timestamp() > 0
         assert row[1:] == ("comment.posted", "python", ["中文", True, 42])
+
+
+def test_oversized_rows_do_not_discard_neighbors_or_send_empty_batches(capfd):
+    client = Mock(spec=Client)
+    client.insert_rows_json.return_value = []
+    text = "x" * 10_000_000
+    with mtel.Emitter(sink=BigQuerySink(client, "demo-project.data.events")) as app:
+        app.event("before")
+        app.event("oversized", text=text)
+        app.event("after")
+        app.flush()
+        app.event("oversized", text=text)
+    batches = [call.args[1] for call in client.insert_rows_json.call_args_list]
+    assert all(batches)
+    assert [row["name"] for batch in batches for row in batch] == ["before", "after"]
+    assert capfd.readouterr().err.count("oversized event") == 1

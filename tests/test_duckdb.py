@@ -165,14 +165,14 @@ def test_invalid_events_report_a_reason_without_body_data(capfd, caplog):
         db.execute(SCHEMA)
         sink = DuckDBSink(db)
         app = mtel.init("comments", sink=sink)
-        app.event("comment.posted", value=float("nan"), text="private data")
+        app.event("comment.posted", value={("invalid",): 1}, text="private data")
         message = capfd.readouterr().err
         assert "JSON encoding failed" in message and "private data" not in message
         app.flush()
         assert not caplog.records
-        app.event("comment.posted", value=1)
+        app.event("comment.posted", value=1, score=float("nan"))
         app.close()
-        assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
+        assert db.execute("SELECT body FROM events").fetchall() == [({"value": 1, "score": None},)]
 
 
 def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks(capfd):

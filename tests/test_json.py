@@ -52,6 +52,19 @@ def test_json_stdout_flushes_captured_logs_before_shutdown(monkeypatch, capsys):
     assert record["context"] == {"file_id": "F42"}
 
 
+def test_nonfinite_numbers_become_null_without_changing_other_fields(capfd):
+    output = StringIO()
+    sinks = mtel.MultiSink(mtel.JSONSink(output), mtel.TerminalSink(color=False))
+    samples = [1.5, {"score": float("inf")}, (float("-inf"), "NaN")]
+    with mtel.Emitter(sink=sinks, limit=float("nan")) as app:
+        app.event("measurement", samples=samples, ok=True)
+    event = json.loads(output.getvalue())
+    assert event["source"]["limit"] is None
+    assert event["body"] == {"samples": [1.5, {"score": None}, [None, "NaN"]], "ok": True}
+    assert samples[1]["score"] == float("inf")
+    assert 'samples=[1.5,{"score":null},[null,"NaN"]]' in capfd.readouterr().err
+
+
 def test_json_sink_isolates_failures_and_recovers(capfd):
     class Writer(StringIO):
         failures = 2
@@ -70,7 +83,7 @@ def test_json_sink_isolates_failures_and_recovers(capfd):
         app.scope(),
     ):
         for _ in range(2):
-            app.event("file.uploaded", size_bytes=float("nan"))
+            app.event("file.uploaded", details={("invalid",): 1})
             app.event("file.uploaded", label="private value")
         app.event("file.indexed")
     assert len(records) == 5
@@ -79,3 +92,32 @@ def test_json_sink_isolates_failures_and_recovers(capfd):
     assert stderr.count("JSONSink write failed") == 1
     assert stderr.count("JSON encoding failed") == 1
     assert "private" not in stderr
+
+
+def test_json_sink_rejects_cycles_but_allows_repeated_objects(capfd):
+    output = StringIO()
+    cycle = []
+    cycle.append(cycle)
+    shared = {"page": 1}
+    with mtel.Emitter(sink=mtel.JSONSink(output)) as app:
+        app.event("invalid", details=cycle)
+        app.event("file.indexed", details=[shared, shared])
+    assert "JSON encoding failed (ValueError)" in capfd.readouterr().err
+    assert json.loads(output.getvalue())["body"]["details"] == [shared, shared]
+
+
+def test_nonfinite_numbers_do_not_repeat_field_conversion():
+    class Label:
+        def __init__(self):
+            self.calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            return "ready"
+
+    output = StringIO()
+    label = Label()
+    with mtel.Emitter(sink=mtel.JSONSink(output)) as app:
+        app.event("measurement", label=label, value=float("nan"))
+    assert json.loads(output.getvalue())["body"] == {"label": "ready", "value": None}
+    assert label.calls == 1

@@ -83,7 +83,7 @@ def test_delivery_report_includes_rejection_and_write_timeout_once(capfd, caplog
     client = Mock(spec=Client)
     client.raw_insert.side_effect = TimeoutError("private address")
     with mtel.Emitter("comments", sink=ClickHouseSink(client)) as app:
-        app.event("comment.invalid", value=float("nan"))
+        app.event("comment.invalid", value={("invalid",): 1})
         app.event("comment.posted")
         app.flush()
         message = capfd.readouterr().err

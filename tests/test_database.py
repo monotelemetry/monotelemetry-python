@@ -12,6 +12,29 @@ from monotelemetry.bigquery import BigQuerySink
 from monotelemetry.postgres import PostgresSink
 
 
+def test_worker_recursion_reaches_thread_hook_and_releases_flush(monkeypatch, capfd):
+    stopped = Event()
+    failures = []
+
+    def report(args):
+        failures.append(args.exc_type)
+        stopped.set()
+
+    monkeypatch.setattr("threading.excepthook", report)
+    db = MagicMock(spec=Connection)
+    db.cursor.side_effect = RecursionError()
+    sink = PostgresSink(db, max_queue_size=1)
+    with mtel.Emitter(sink=sink) as app:
+        app.event("saved")
+        assert stopped.wait(5)
+        app.event("late")
+        sink.flush(timeout_millis=0)
+    assert failures == [RecursionError]
+    assert db.cursor.call_count == 1
+    message = capfd.readouterr().err
+    assert "sink is closed" in message and "timed out" not in message
+
+
 def test_slow_writer_bounds_bytes_and_releases_capacity(capfd):
     written = []
     started, resume = Event(), Event()

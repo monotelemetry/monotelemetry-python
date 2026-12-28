@@ -1,9 +1,37 @@
 import json
+import math
 import sys
 from threading import Lock
-from typing import TextIO
+from typing import Any, TextIO
 
 from ._core import Event, _Isolate, _warn
+
+
+def _finite(value: Any, active: set[int]) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    key = id(value)
+    if key in active:
+        raise ValueError("Circular reference detected")
+    active.add(key)
+    if isinstance(value, dict):
+        result = {name: _finite(item, active) for name, item in value.items()}
+    else:
+        result = [_finite(item, active) for item in value]
+    active.remove(key)
+    return result
+
+
+def _dumps(value: Any, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(
+        _finite(value, set()),
+        ensure_ascii=ensure_ascii,
+        default=str,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
 
 
 def _encode_event(event: Event, sink: object) -> str | None:
@@ -15,7 +43,7 @@ def _encode_event(event: Event, sink: object) -> str | None:
             "source": event["source"],
             "context": event["context"],
         }
-        return json.dumps(record, default=str, allow_nan=False, separators=(",", ":"))
+        return _dumps(record)
     return None
 
 
