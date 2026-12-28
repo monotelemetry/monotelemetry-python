@@ -357,6 +357,9 @@ class Emitter(AbstractContextManager["Emitter"]):
     def __init__(self, /, service: str | None = None, *, sink: Sink, **source: Any):
         """Create an independent emitter. Extra keyword arguments become source fields.
 
+        A custom sink should treat the event as read-only and copy any nested data
+        it needs after returning.
+
         >>> import monotelemetry as mtel
         >>> events = []
         >>> app = mtel.Emitter("uploads", sink=events.append, region="eu")

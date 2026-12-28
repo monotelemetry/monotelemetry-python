@@ -13,6 +13,7 @@ from ._core import (
     init,
     scope,
 )
+from ._json import JSONSink
 from ._terminal import TerminalSink
 from .logging import LoggingHandler
 
@@ -32,6 +33,7 @@ __all__ = [
     "Emitter",
     "Event",
     "FilterSink",
+    "JSONSink",
     "LoggingHandler",
     "MultiSink",
     "Propagation",
