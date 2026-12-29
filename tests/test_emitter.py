@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 import monotelemetry as mtel
 from monotelemetry.opentelemetry import SpanEventProcessor
@@ -158,12 +159,11 @@ def test_adapters_keep_emitter_when_span_ends_outside_scope():
     finally:
         provider.shutdown()
     assert not other
-    assert [e["name"] for e in events] == ["log", "span.started", "indexed", "span.ended"]
+    assert [e["name"] for e in events] == ["log", "span", "indexed"]
     assert all(e["context"]["file_id"] == "F42" for e in events)
-    assert "count" not in events[1]["body"]["attributes"]
-    assert events[3]["body"]["attributes"]["count"] == 2
+    assert events[1]["body"]["attributes"]["count"] == 2
     expected = int(span.get_span_context().trace_flags)
-    assert events[1]["body"]["trace_flags"] == events[3]["body"]["trace_flags"] == expected
+    assert events[1]["body"]["trace_flags"] == expected
 
 
 @pytest.mark.parametrize("value", [42, True, None, [], {"id": 7}])
@@ -420,3 +420,44 @@ def test_terminal_lines_from_concurrent_publishers(capsys):
         idx = int(row.split('comment_id="C')[1].rstrip('"'))
         assert f'author="{UUID(int=idx)}" weight="0.125"' in row
         assert ' service="comments"' in row
+
+
+def test_native_events_follow_unsampled_spans_without_changing_baggage():
+    events = []
+    provider = TracerProvider(sampler=ALWAYS_OFF)
+    processor = SpanEventProcessor()
+    provider.add_span_processor(processor)
+    tracer = provider.get_tracer("storage")
+    try:
+        with (
+            mtel.Emitter(sink=events.append) as app,
+            app.scope(file_id="F42"),
+            tracer.start_as_current_span("read") as parent,
+        ):
+            app.event("file.opened")
+            with tracer.start_as_current_span("lookup") as child:
+                mtel.event("cache.miss")
+                with mtel.scope(trace_id="explicit"):
+                    app.event("explicit")
+                assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
+            second = SpanEventProcessor()
+            processor.shutdown()
+            processor.shutdown()
+            app.event("file.read")
+            second.shutdown()
+            app.event("detached")
+    finally:
+        provider.shutdown()
+
+    outer = parent.get_span_context()
+    inner = child.get_span_context()
+    fields = {"file_id": "F42"}
+    ids = {**fields, "trace_id": f"{outer.trace_id:032x}", "span_id": f"{outer.span_id:016x}"}
+    assert inner.span_id != outer.span_id
+    assert [event["context"] for event in events] == [
+        ids,
+        {**ids, "span_id": f"{inner.span_id:016x}"},
+        {**fields, "trace_id": "explicit"},
+        ids,
+        fields,
+    ]

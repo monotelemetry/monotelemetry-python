@@ -65,6 +65,7 @@ _init_lock = threading.RLock()
 
 
 Sink = Callable[[Event], None]
+_correlate: Callable[[Event], Event] | None = None
 
 
 def _enabled(sink: Sink, name: str) -> bool:
@@ -699,7 +700,13 @@ def _emit(
         )
         instant = datetime.fromtimestamp(seconds, UTC)
         timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
-        if fields is None:
-            fields = context()
-        record = Event(time=timestamp, name=name, body=body, source=origin, context=fields)
+        record = Event(
+            time=timestamp,
+            name=name,
+            body=body,
+            source=origin,
+            context=context() if fields is None else fields,
+        )
+        if fields is None and _correlate is not None:
+            record = _correlate(record)
         target(record)

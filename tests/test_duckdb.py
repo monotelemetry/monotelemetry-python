@@ -34,7 +34,7 @@ def test_active_trace_survives_database_delivery():
     span = NonRecordingSpan(SpanContext(42, 7, False, TraceFlags(1)))
     with duckdb.connect() as db:
         db.execute(SCHEMA)
-        with mtel.init("comments", sink=otel.TraceIdSink(DuckDBSink(db))):
+        with mtel.init("comments", sink=otel.SpanContextSink(DuckDBSink(db))):
             with use_span(span):
                 mtel.event("comment.posted")
                 with mtel.scope(trace_id="own"):
@@ -42,7 +42,7 @@ def test_active_trace_survives_database_delivery():
             mtel.event("comment.restored")
         rows = dict(db.execute("SELECT name, context FROM events").fetchall())
         assert rows == {
-            "comment.posted": {"trace_id": f"{42:032x}"},
+            "comment.posted": {"trace_id": f"{42:032x}", "span_id": f"{7:016x}"},
             "comment.hidden": {"trace_id": "own"},
             "comment.restored": {},
         }

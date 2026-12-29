@@ -163,6 +163,7 @@ def _encode(event: Event, resource: Resource | None):
                 prefix, _, field = key.partition(".")
                 if (
                     key not in {"", "body", "source", "context", "body.attributes"}
+                    and not (prefix == "body" and origin.span_event is False and field in body)
                     and not (prefix == "source" and field in local)
                     and not (prefix == "context" and field in fields)
                 ):

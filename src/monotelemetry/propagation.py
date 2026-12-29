@@ -70,7 +70,7 @@ def _bind(bindings: _Bindings, remote: tuple[str, str] | None) -> Iterator[None]
 
 
 class TraceIdSink(_Wrapper):
-    """Fill a missing trace_id from the incoming W3C traceparent at delivery.
+    """Copy the incoming W3C trace ID when both trace_id and span_id are absent.
 
     >>> import monotelemetry as mtel
     >>> events = []
@@ -83,7 +83,8 @@ class TraceIdSink(_Wrapper):
     """
 
     def _deliver(self, sink: Sink, event: Event) -> None:
-        if remote := _REMOTE.get():
+        remote = _REMOTE.get()
+        if remote and "span_id" not in event["context"]:
             event = add_context(event, "trace_id", remote[0][3:35])
         sink(event)
 
