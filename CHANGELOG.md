@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.0.3 (2026-12-30)
+
+### Breaking changes
+
+- Replace `monotelemetry.opentelemetry.TraceIdSink` with `monotelemetry.opentelemetry.SpanContextSink`. For incoming W3C headers, `monotelemetry.TraceIdSink` copies the trace ID only when both IDs are absent.
+- Span capture emits one `span` event on completion. Update queries that use `span.started` or `span.ended`. Its `time` is the start time and `body.duration_s` is elapsed time in seconds.
+
+### Features and fixes
+
+- Fill missing `context.trace_id` and `context.span_id` from the active span. If either ID conflicts, keep both fields unchanged. With span capture enabled, events from the same emitter pick up these IDs automatically.
+- Keep each OpenTelemetry span event’s name, timestamp and attributes, even when the span ends in a different scope.
+- Add indexes and time-based layouts to the bundled ClickHouse, PostgreSQL and ScopeDB schemas. Existing tables require a separate migration.
+
 ## v0.0.2 (2026-12-28)
 
 ### Breaking changes
