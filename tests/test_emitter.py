@@ -158,12 +158,11 @@ def test_adapters_keep_emitter_when_span_ends_outside_scope():
     finally:
         provider.shutdown()
     assert not other
-    assert [e["name"] for e in events] == ["log", "span.started", "indexed", "span.ended"]
+    assert [e["name"] for e in events] == ["log", "span", "indexed"]
     assert all(e["context"]["file_id"] == "F42" for e in events)
-    assert "count" not in events[1]["body"]["attributes"]
-    assert events[3]["body"]["attributes"]["count"] == 2
+    assert events[1]["body"]["attributes"]["count"] == 2
     expected = int(span.get_span_context().trace_flags)
-    assert events[1]["body"]["trace_flags"] == events[3]["body"]["trace_flags"] == expected
+    assert events[1]["body"]["trace_flags"] == expected
 
 
 @pytest.mark.parametrize("value", [42, True, None, [], {"id": 7}])

@@ -592,11 +592,10 @@ def test_only_captured_logs_use_the_logging_projection():
         provider.shutdown()
     records.sort(key=lambda r: r.time_unix_nano)
     assert [record.event_name for record in records] == [
-        "span.started",
+        "span",
         "comment.saved",
         "log",
         "log",
-        "span.ended",
     ]
     identity = span.get_span_context()
     for record in records:
@@ -632,10 +631,9 @@ def test_span_locations_export_once_and_keep_conflicting_attributes():
             span.add_event("file.sent", {**old, "code.file.path": "send.py", "code.line.number": 8})
         provider.shutdown()
     assert [r.event_name for r in records] == [
-        "span.started",
+        "span",
         "file.read",
         "file.sent",
-        "span.ended",
     ]
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
@@ -680,7 +678,7 @@ def test_captured_spans_and_logs_keep_conflicting_ids(init_emitter):
             with mtel.scope(**fields), tracer.start_as_current_span("job") as span:
                 logger.info("working")
                 span.add_event("step")
-            assert [event["context"] for event in events] == [fields] * 4
+            assert [event["context"] for event in events] == [fields] * 3
     provider.shutdown()
 
 
@@ -694,11 +692,12 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
             parent = tracer.start_span("ingress", kind=SpanKind.SERVER, start_time=start)
             with use_span(parent):
                 child = tracer.start_span(
-                    "write",
+                    "prepare",
                     kind=SpanKind.CLIENT,
                     start_time=start + 5,
                     links=[Link(parent.get_span_context(), {"rel": "request"})],
                 )
+                child.update_name("write")
                 child.set_attribute("rows", 3)
                 child.set_attribute("body.duration_s", 42)
                 child.add_event(
@@ -711,15 +710,13 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         parent.end(end_time=start + 10)
         provider.shutdown()
     assert [r.event_name for r in records] == [
-        "span.started",
+        "span",
         "comment.persisted",
-        "span.ended",
-        "span.started",
-        "span.ended",
+        "span",
     ]
-    assert [r.time_unix_nano - start for r in records] == [5, 7, 9, 0, 10]
+    assert [r.time_unix_nano - start for r in records] == [5, 7, 0]
     for index, record in enumerate(records):
-        identity = (parent if index in (3, 4) else child).get_span_context()
+        identity = (parent if index == 2 else child).get_span_context()
         attrs = {item.key: item.value for item in record.attributes}
         context = group_fields(attrs, "context")
         assert context["post_id"].string_value == "P42"
@@ -728,35 +725,31 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         assert record.span_id.hex() == f"{identity.span_id:016x}"
         assert group_fields(attrs, "source") == {}
         body = group_fields(attrs, "body")
-        if index in (2, 4):
-            assert body["duration_s"].double_value == (4e-9 if index == 2 else 1e-8)
-        else:
-            assert "duration_s" not in body
         if index == 1:
             assert body == {}
             assert attrs["id"].int_value == 1
             assert attrs["code.file.path"].string_value == "comments.py"
             assert attrs["code.line.number"].int_value == 7
             continue
-        if index in (3, 4):
+        if index == 2:
+            assert body["duration_s"].double_value == 1e-8
             assert body["kind"].string_value == "server"
             assert body["span_name"].string_value == "ingress"
             assert "parent_span_id" not in body
-            if index == 4:
-                assert body["status"].string_value == "unset"
+            assert body["status"].string_value == "unset"
             continue
+        assert body["duration_s"].double_value == 4e-9
         assert body["kind"].string_value == "client"
         assert body["span_name"].string_value == "write"
-        assert body["parent_span_id"].string_value == records[3].span_id.hex()
-        if index == 2:
-            assert body["status"].string_value == "error"
-            assert body["status_message"].string_value == "busy"
-            assert fields(body["attributes"])["body.duration_s"].int_value == 42
-            assert attrs["rows"].int_value == 3
-            link = fields(body["links"].array_value.values[0])
-            assert link["trace_id"].string_value == records[3].trace_id.hex()
-            assert link["span_id"].string_value == records[3].span_id.hex()
-            assert fields(link["attributes"])["rel"].string_value == "request"
+        assert body["parent_span_id"].string_value == records[2].span_id.hex()
+        assert body["status"].string_value == "error"
+        assert body["status_message"].string_value == "busy"
+        assert fields(body["attributes"])["body.duration_s"].int_value == 42
+        assert attrs["rows"].int_value == 3
+        link = fields(body["links"].array_value.values[0])
+        assert link["trace_id"].string_value == records[2].trace_id.hex()
+        assert link["span_id"].string_value == records[2].span_id.hex()
+        assert fields(link["attributes"])["rel"].string_value == "request"
 
 
 def test_buffered_events_keep_their_original_trace_and_observation_time(init_emitter):
@@ -1051,7 +1044,7 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
     resources = []
     with collect_logs(resources) as (records, sink), ThreadPoolExecutor(max_workers=1) as pool:
         list(pool.map(sink, deepcopy(captured)))
-    assert [record.event_name for record in records] == ["span.started", "exception", "span.ended"]
+    assert [record.event_name for record in records] == ["span", "exception"]
     for group in resources:
         attrs = {item.key: item.value for item in group.resource.attributes}
         assert group.schema_url == "https://schemas.test/resource"
@@ -1088,14 +1081,11 @@ def test_native_spans_keep_scope_resource_and_original_attributes_after_bufferin
         assert fields(body["attributes"])["source.service"].string_value == "span-service"
         assert fields(body["attributes"])["body"].string_value == "original"
         assert body["trace_state"].string_value == "vendor=ok"
-        if record.event_name == "span.ended":
-            assert attrs["error.type"].string_value == "failed_write"
-            assert (
-                body["dropped_links_count"].int_value == body["dropped_events_count"].int_value == 1
-            )
-            link = fields(body["links"].array_value.values[0])
-            assert link["trace_flags"].int_value == 3
-            assert link["trace_state"].string_value == "upstream=one"
+        assert attrs["error.type"].string_value == "failed_write"
+        assert body["dropped_links_count"].int_value == body["dropped_events_count"].int_value == 1
+        link = fields(body["links"].array_value.values[0])
+        assert link["trace_flags"].int_value == 3
+        assert link["trace_state"].string_value == "upstream=one"
 
 
 def test_otlp_environment_paths_and_headers(monkeypatch):
