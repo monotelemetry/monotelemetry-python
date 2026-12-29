@@ -1,4 +1,4 @@
-from .._core import Event, Sink, _delivering, _emit, _Source, _Wrapper, add_context, context
+from .._core import Event, Sink, _delivering, _emit, _Source, _Wrapper, context
 
 try:
     from opentelemetry import context as otel_context
@@ -28,12 +28,21 @@ def _suppressed() -> bool:
     )
 
 
+def _with_span_ids(fields: dict[str, str], trace: tuple[int, int, int]) -> dict[str, str]:
+    if "trace_id" in fields and "span_id" in fields:
+        return fields
+    trace_id = f"{trace[0]:032x}"
+    span_id = f"{trace[1]:016x}"
+    if fields.get("trace_id", trace_id) != trace_id or fields.get("span_id", span_id) != span_id:
+        return fields
+    return {"trace_id": trace_id, "span_id": span_id, **fields}
+
+
 def _capture(emitter, name, body, source, timestamp_ns, *, span):
     fields = context()
     if span and span.is_valid:
         source.trace = span.trace_id, span.span_id, span.trace_flags
-        fields.setdefault("trace_id", f"{span.trace_id:032x}")
-        fields.setdefault("span_id", f"{span.span_id:016x}")
+        fields = _with_span_ids(fields, source.trace)
     _emit(emitter, name, body, source, timestamp_ns, fields=fields)
 
 
@@ -48,19 +57,21 @@ def _trace(source) -> tuple[int, int, int] | None:
     return None
 
 
-class TraceIdSink(_Wrapper):
-    """Fill a missing trace_id from the active OpenTelemetry span.
+class SpanContextSink(_Wrapper):
+    """Fill missing trace_id and span_id from the active OpenTelemetry span.
+
+    If either ID conflicts or the span is invalid, both fields stay unchanged.
 
     >>> import monotelemetry as mtel
     >>> from opentelemetry.sdk.trace import TracerProvider
     >>> events = []
-    >>> from monotelemetry.opentelemetry import TraceIdSink
+    >>> from monotelemetry.opentelemetry import SpanContextSink
     >>> provider = TracerProvider()
     >>> with provider.get_tracer("uploads").start_as_current_span("index"):
-    ...     with mtel.Emitter(sink=TraceIdSink(events.append)) as app:
+    ...     with mtel.Emitter(sink=SpanContextSink(events.append)) as app:
     ...         app.event("file.indexed")
-    >>> len(events[0]["context"]["trace_id"])
-    32
+    >>> sorted(events[0]["context"])
+    ['span_id', 'trace_id']
     >>> provider.shutdown()
     """
 
@@ -71,7 +82,10 @@ class TraceIdSink(_Wrapper):
             captured = _CapturedSource(source)
             captured.observed_ns = source.observed_ns
             captured.trace = trace
-            event = {**event, "source": captured}
+            source = captured
+        fields = event["context"]
         if trace:
-            event = add_context(event, "trace_id", f"{trace[0]:032x}")
+            fields = _with_span_ids(fields, trace)
+        if fields is not event["context"] or source is not event["source"]:
+            event = {**event, "source": source, "context": fields}
         sink(event)

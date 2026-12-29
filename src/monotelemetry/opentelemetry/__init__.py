@@ -3,18 +3,18 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ._context import TraceIdSink
+    from ._context import SpanContextSink
     from ._logs import OpenTelemetrySink
     from ._spans import SpanEventProcessor
 
-__all__ = ["OpenTelemetrySink", "SpanEventProcessor", "TraceIdSink"]
+__all__ = ["OpenTelemetrySink", "SpanContextSink", "SpanEventProcessor"]
 
 
 def __getattr__(name: str):
-    if name == "TraceIdSink":
-        from ._context import TraceIdSink
+    if name == "SpanContextSink":
+        from ._context import SpanContextSink
 
-        return TraceIdSink
+        return SpanContextSink
     if name == "OpenTelemetrySink":
         from ._logs import OpenTelemetrySink
 

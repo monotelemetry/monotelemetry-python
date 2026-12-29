@@ -651,6 +651,39 @@ def test_span_locations_export_once_and_keep_conflicting_attributes():
             assert not {"code.filepath", "code.lineno"} & attrs.keys()
 
 
+def test_span_context_sink_fills_only_compatible_ids(init_emitter):
+    events = []
+    init_emitter("jobs", sink=otel.SpanContextSink(events.append))
+    span = SpanContext(123, 17, False, TraceFlags(1))
+    pair = {"trace_id": f"{span.trace_id:032x}", "span_id": f"{span.span_id:016x}"}
+    with use_span(NonRecordingSpan(span)):
+        for fields in ({}, {"trace_id": pair["trace_id"]}, {"span_id": pair["span_id"]}, pair):
+            with mtel.scope(**fields):
+                mtel.event("job.started")
+                assert events.pop()["context"] == pair
+                assert mtel.context() == fields
+        for fields in ({"trace_id": "other"}, {"span_id": ""}, {"trace_id": "A", "span_id": "B"}):
+            with mtel.scope(**fields):
+                mtel.event("job.started")
+                assert events.pop()["context"] == fields
+
+
+def test_captured_spans_and_logs_keep_conflicting_ids(init_emitter):
+    events = []
+    init_emitter("jobs", sink=events.append)
+    provider = TracerProvider()
+    provider.add_span_processor(SpanEventProcessor())
+    tracer = provider.get_tracer("jobs")
+    with capture_logger("jobs", mtel.LoggingHandler()) as logger:
+        for fields in ({"trace_id": "other"}, {"span_id": ""}):
+            events.clear()
+            with mtel.scope(**fields), tracer.start_as_current_span("job") as span:
+                logger.info("working")
+                span.add_event("step")
+            assert [event["context"] for event in events] == [fields] * 4
+    provider.shutdown()
+
+
 def test_otel_recording_spans_and_explicit_events_to_otlp():
     provider = TracerProvider()
     provider.add_span_processor(SpanEventProcessor())
@@ -667,6 +700,7 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
                     links=[Link(parent.get_span_context(), {"rel": "request"})],
                 )
                 child.set_attribute("rows", 3)
+                child.set_attribute("body.duration_s", 42)
                 child.add_event(
                     "comment.persisted",
                     {"code.file.path": "comments.py", "code.line.number": 7, "id": 1},
@@ -694,7 +728,10 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         assert record.span_id.hex() == f"{identity.span_id:016x}"
         assert group_fields(attrs, "source") == {}
         body = group_fields(attrs, "body")
-        assert "duration_ms" not in body
+        if index in (2, 4):
+            assert body["duration_s"].double_value == (4e-9 if index == 2 else 1e-8)
+        else:
+            assert "duration_s" not in body
         if index == 1:
             assert body == {}
             assert attrs["id"].int_value == 1
@@ -714,7 +751,7 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         if index == 2:
             assert body["status"].string_value == "error"
             assert body["status_message"].string_value == "busy"
-            assert "attributes" not in body
+            assert fields(body["attributes"])["body.duration_s"].int_value == 42
             assert attrs["rows"].int_value == 3
             link = fields(body["links"].array_value.values[0])
             assert link["trace_id"].string_value == records[3].trace_id.hex()
@@ -733,7 +770,7 @@ def test_buffered_events_keep_their_original_trace_and_observation_time(init_emi
         "trace_id": "own",
         "span_id": "own",
     }
-    init_emitter("comments", sink=otel.TraceIdSink(captured.append))
+    init_emitter("comments", sink=otel.SpanContextSink(captured.append))
     before = time.time_ns()
     with mtel.scope(**local), capture_logger("comments.delay", mtel.LoggingHandler()) as logger:
         with use_span(NonRecordingSpan(original)):

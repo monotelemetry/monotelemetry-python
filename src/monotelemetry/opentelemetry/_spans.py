@@ -117,6 +117,8 @@ class SpanEventProcessor(SpanProcessor):
                 source.dropped_attributes = getattr(item, "dropped_attributes", 0)
                 _capture(emitter, item.name, attrs, source, item.timestamp, span=identity)
             body = _body(span, identity)
+            if start is not None and span.end_time is not None and span.end_time >= start:
+                body["duration_s"] = (span.end_time - start) / 1_000_000_000
             body["status"] = span.status.status_code.name.lower()
             if span.status.description:
                 body["status_message"] = span.status.description

@@ -208,9 +208,9 @@ def test_forwarding_is_independent_of_active_spans():
         sink=mtel.MultiSink(
             plain.append,
             mtel.TraceIdSink(remote.append),
-            otel.TraceIdSink(active.append),
-            mtel.TraceIdSink(otel.TraceIdSink(first.append)),
-            otel.TraceIdSink(mtel.TraceIdSink(second.append)),
+            otel.SpanContextSink(active.append),
+            mtel.TraceIdSink(otel.SpanContextSink(first.append)),
+            otel.SpanContextSink(mtel.TraceIdSink(second.append)),
         )
     )
     wire = mtel.Propagation()
@@ -222,20 +222,26 @@ def test_forwarding_is_independent_of_active_spans():
         assert wire.inject_headers({"Traceparent": "owned"}) == {"baggage": "post_id=P42"}
         with mtel.scope(trace_id=""):
             app.event("comment.edited")
+        with mtel.scope(span_id="other"):
+            app.event("job.conflicting")
+        with mtel.scope(span_id=f"{span.span_id:016x}"):
+            app.event("job.matching")
     with use_span(NonRecordingSpan(span)):
         app.event("job.started")
     assert plain[0]["context"] == {"post_id": "P42"}
     assert not hasattr(plain[0]["source"], "trace")
-    assert remote[0]["context"]["trace_id"] == first[0]["context"]["trace_id"] == PARENT[3:35]
     assert (
-        active[0]["context"]["trace_id"]
-        == second[0]["context"]["trace_id"]
-        == f"{span.trace_id:032x}"
+        remote[0]["context"] == first[0]["context"] == {"post_id": "P42", "trace_id": PARENT[3:35]}
     )
+    pair = {"trace_id": f"{span.trace_id:032x}", "span_id": f"{span.span_id:016x}"}
+    assert active[0]["context"] == second[0]["context"] == {"post_id": "P42", **pair}
     for rows in (plain, remote, active, first, second):
-        assert rows[1]["context"]["trace_id"] == ""
-    assert remote[2]["context"] == {}
-    assert first[2]["context"] == {"trace_id": f"{span.trace_id:032x}"}
+        assert rows[1]["context"] == {"post_id": "P42", "trace_id": ""}
+    for rows in (first, second):
+        assert rows[2]["context"] == {"post_id": "P42", "span_id": "other"}
+        assert rows[3]["context"] == {"post_id": "P42", **pair}
+    assert remote[4]["context"] == {}
+    assert first[4]["context"] == pair
     extra = mtel.add_context(plain[0], "job", "J1")
     assert mtel.add_context(extra, "job", "J2")["context"]["job"] == "J1"
     assert "job" not in plain[0]["context"]
