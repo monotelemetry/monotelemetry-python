@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 import monotelemetry as mtel
 from monotelemetry.opentelemetry import SpanEventProcessor
@@ -419,3 +420,44 @@ def test_terminal_lines_from_concurrent_publishers(capsys):
         idx = int(row.split('comment_id="C')[1].rstrip('"'))
         assert f'author="{UUID(int=idx)}" weight="0.125"' in row
         assert ' service="comments"' in row
+
+
+def test_native_events_follow_unsampled_spans_without_changing_baggage():
+    events = []
+    provider = TracerProvider(sampler=ALWAYS_OFF)
+    processor = SpanEventProcessor()
+    provider.add_span_processor(processor)
+    tracer = provider.get_tracer("storage")
+    try:
+        with (
+            mtel.Emitter(sink=events.append) as app,
+            app.scope(file_id="F42"),
+            tracer.start_as_current_span("read") as parent,
+        ):
+            app.event("file.opened")
+            with tracer.start_as_current_span("lookup") as child:
+                mtel.event("cache.miss")
+                with mtel.scope(trace_id="explicit"):
+                    app.event("explicit")
+                assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
+            second = SpanEventProcessor()
+            processor.shutdown()
+            processor.shutdown()
+            app.event("file.read")
+            second.shutdown()
+            app.event("detached")
+    finally:
+        provider.shutdown()
+
+    outer = parent.get_span_context()
+    inner = child.get_span_context()
+    fields = {"file_id": "F42"}
+    ids = {**fields, "trace_id": f"{outer.trace_id:032x}", "span_id": f"{outer.span_id:016x}"}
+    assert inner.span_id != outer.span_id
+    assert [event["context"] for event in events] == [
+        ids,
+        {**ids, "span_id": f"{inner.span_id:016x}"},
+        {**fields, "trace_id": "explicit"},
+        ids,
+        fields,
+    ]

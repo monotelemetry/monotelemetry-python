@@ -57,6 +57,22 @@ def _trace(source) -> tuple[int, int, int] | None:
     return None
 
 
+def _enrich(event: Event) -> Event:
+    source = event["source"]
+    trace = _trace(source)
+    if isinstance(source, _Source) and not isinstance(source, _CapturedSource):
+        captured = _CapturedSource(source)
+        captured.observed_ns = source.observed_ns
+        captured.trace = trace
+        source = captured
+    fields = event["context"]
+    if trace:
+        fields = _with_span_ids(fields, trace)
+    if fields is not event["context"] or source is not event["source"]:
+        event = {**event, "source": source, "context": fields}
+    return event
+
+
 class SpanContextSink(_Wrapper):
     """Fill missing trace_id and span_id from the active OpenTelemetry span.
 
@@ -76,16 +92,4 @@ class SpanContextSink(_Wrapper):
     """
 
     def _deliver(self, sink: Sink, event: Event) -> None:
-        source = event["source"]
-        trace = _trace(source)
-        if isinstance(source, _Source) and not isinstance(source, _CapturedSource):
-            captured = _CapturedSource(source)
-            captured.observed_ns = source.observed_ns
-            captured.trace = trace
-            source = captured
-        fields = event["context"]
-        if trace:
-            fields = _with_span_ids(fields, trace)
-        if fields is not event["context"] or source is not event["source"]:
-            event = {**event, "source": source, "context": fields}
-        sink(event)
+        sink(_enrich(event))

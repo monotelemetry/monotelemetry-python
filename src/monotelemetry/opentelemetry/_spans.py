@@ -1,7 +1,16 @@
+from weakref import WeakSet
+
 from opentelemetry.sdk.trace import SpanProcessor
 
-from .._core import _activate, _current_emitter, context
-from ._context import _capture, _CapturedSource, _suppressed
+from .. import _core
+from .._core import Event, _activate, _current_emitter, context
+from ._context import _capture, _CapturedSource, _enrich, _suppressed
+
+_processors: WeakSet["SpanEventProcessor"] = WeakSet()
+
+
+def _correlate(event: Event) -> Event:
+    return _enrich(event) if _processors else event
 
 
 def _source(span, attributes, *, event=False):
@@ -56,6 +65,8 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.shutdown()
         """
         self._contexts = {}
+        _processors.add(self)
+        _core._correlate = _correlate
 
     def on_start(self, span, parent_context=None):
         """Save the emitter and context for later delivery when a span starts.
@@ -75,7 +86,7 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.shutdown()
         """
         emitter = _current_emitter()
-        if emitter is None or _suppressed():
+        if emitter is None or _suppressed() or self not in _processors:
             return
         identity = span.get_span_context()
         self._contexts[identity.trace_id, identity.span_id] = (emitter, context())
@@ -147,4 +158,5 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.add_span_processor(SpanEventProcessor())
         >>> provider.shutdown()
         """
+        _processors.discard(self)
         self._contexts.clear()
