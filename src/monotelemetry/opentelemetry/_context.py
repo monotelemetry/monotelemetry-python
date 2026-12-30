@@ -1,4 +1,4 @@
-from .._core import Event, Sink, _delivering, _emit, _Source, _Wrapper, context
+from .._core import Event, Sink, _delivering, _emit, _Wrapper, context
 
 try:
     from opentelemetry import context as otel_context
@@ -6,14 +6,6 @@ try:
 except ImportError:
     get_current_span = None
     otel_context = None
-
-
-class _CapturedSource(_Source):
-    trace: tuple[int, int, int] | None = None
-    resource: tuple[str, dict] | None = None
-    scope: tuple[str, str, str, dict] | None = None
-    span_event: bool | None = None
-    dropped_attributes = 0
 
 
 def _current_span():
@@ -28,7 +20,7 @@ def _suppressed() -> bool:
     )
 
 
-def _with_span_ids(fields: dict[str, str], trace: tuple[int, int, int]) -> dict[str, str]:
+def _with_span_ids(fields: dict[str, str], trace: tuple[int, int]) -> dict[str, str]:
     if "trace_id" in fields and "span_id" in fields:
         return fields
     trace_id = f"{trace[0]:032x}"
@@ -41,36 +33,53 @@ def _with_span_ids(fields: dict[str, str], trace: tuple[int, int, int]) -> dict[
 def _capture(emitter, name, body, source, timestamp_ns, *, span):
     fields = context()
     if span and span.is_valid:
-        source.trace = span.trace_id, span.span_id, span.trace_flags
-        fields = _with_span_ids(fields, source.trace)
+        fields = _with_span_ids(fields, (span.trace_id, span.span_id))
     _emit(emitter, name, body, source, timestamp_ns, fields=fields)
 
 
-def _trace(source) -> tuple[int, int, int] | None:
-    if isinstance(source, _CapturedSource):
-        return source.trace
-    if isinstance(source, _Source) and not _delivering.get():
+def _span_record(event: Event) -> bool:
+    body = event["body"]
+    return (
+        event["name"] == "span"
+        and isinstance(body.get("span_name"), str)
+        and isinstance(body.get("kind"), str)
+    )
+
+
+def _trace(event: Event) -> tuple[int, int, int] | None:
+    summary = _span_record(event)
+    source = event["source"]
+    if summary or type(source.get("trace_flags")) is int:
+        fields = event["context"]
+        trace_id = fields.get("trace_id", "")
+        span_id = fields.get("span_id", "")
+        flags = (event["body"] if summary else source).get("trace_flags")
+        if (
+            len(trace_id) != 32
+            or len(span_id) != 16
+            or type(flags) is not int
+            or not 0 <= flags <= 255
+            or any(c not in "0123456789abcdef" for c in trace_id + span_id)
+        ):
+            return None
+        trace, span = int(trace_id, 16), int(span_id, 16)
+        return (trace, span, flags) if trace and span else None
+    if not _delivering.get():
         return None
-    span = _current_span()
-    if span and span.is_valid:
-        return span.trace_id, span.span_id, span.trace_flags
+    active = _current_span()
+    if active and active.is_valid:
+        return active.trace_id, active.span_id, active.trace_flags
     return None
 
 
 def _enrich(event: Event) -> Event:
-    source = event["source"]
-    trace = _trace(source)
-    if isinstance(source, _Source) and not isinstance(source, _CapturedSource):
-        captured = _CapturedSource(source)
-        captured.observed_ns = source.observed_ns
-        captured.trace = trace
-        source = captured
-    fields = event["context"]
-    if trace:
-        fields = _with_span_ids(fields, trace)
-    if fields is not event["context"] or source is not event["source"]:
-        event = {**event, "source": source, "context": fields}
-    return event
+    if _span_record(event) or type(event["source"].get("trace_flags")) is int:
+        return event
+    span = _current_span()
+    if not span or not span.is_valid:
+        return event
+    fields = _with_span_ids(event["context"], (span.trace_id, span.span_id))
+    return event if fields is event["context"] else {**event, "context": fields}
 
 
 class SpanContextSink(_Wrapper):

@@ -17,9 +17,8 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util.types import AnyValue
 
-from .._core import Event, _Source, _warn
-from ..logging import _LogBody
-from ._context import _CapturedSource, _trace
+from .._core import Event, _warn
+from ._context import _span_record, _trace
 
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.logs import LogRecord, SeverityNumber
@@ -75,12 +74,13 @@ def _positive_int(value: object) -> int | None:
     return None
 
 
-def _resource(source, remaining):
+def _resource(source, remaining, captured):
     schema = ""
     resource = {}
-    if isinstance(source, _CapturedSource) and source.resource:
-        schema, attributes = source.resource
-        resource.update(attributes)
+    if captured and isinstance(source.get("resource"), dict):
+        resource.update(remaining.pop("resource"))
+        if isinstance(source.get("resource_schema_url"), str):
+            schema = remaining.pop("resource_schema_url")
     for key, mapped in _RESOURCE_KEYS.items():
         for candidate in (mapped, key):
             value = source.get(candidate)
@@ -102,85 +102,94 @@ def _resource(source, remaining):
 
 def _encode(event: Event, resource: Resource | None):
     source = event["source"]
-    origin = source if isinstance(source, _CapturedSource) else None
-    original = event["body"]
-    body = original.copy()
+    body = event["body"].copy()
     local = source.copy()
+    is_span = _span_record(event)
+    is_event = not is_span and type(source.get("trace_flags")) is int
+    dropped = 0
+    if is_span or is_event:
+        count = (body if is_span else local).get("dropped_attributes_count")
+        if type(count) is int and count > 0:
+            dropped = count
+            if is_event:
+                del local["dropped_attributes_count"]
     if resource is None:
-        resource = _resource(source, local)
+        resource = _resource(source, local, is_span or is_event)
     fields = event["context"].copy()
     attrs: dict[str, object] = {}
     component = source.get("component")
-    if origin is not None and origin.scope:
-        scope = InstrumentationScope(*origin.scope)
-    elif isinstance(original, _LogBody) and isinstance(component, str) and component:
-        scope = InstrumentationScope(component)
+    if isinstance(component, str) and component and (is_span or is_event):
+        scope = InstrumentationScope(
+            local.pop("component"),
+            local.pop("scope_version", None)
+            if isinstance(local.get("scope_version"), str)
+            else None,
+            local.pop("scope_schema_url", None)
+            if isinstance(local.get("scope_schema_url"), str)
+            else None,
+            local.pop("scope_attributes", None)
+            if isinstance(local.get("scope_attributes"), dict)
+            else None,
+        )
+    elif (
+        isinstance(component, str)
+        and component
+        and any(k in body for k in ("message", "levelno", "levelname"))
+    ):
+        scope = InstrumentationScope(local.pop("component"))
     else:
         scope = InstrumentationScope("monotelemetry")
-    if (
-        isinstance(original, _LogBody) or (origin is not None and origin.scope)
-    ) and component == scope.name:
-        local.pop("component", None)
 
     severity = None
     text = None
     content = event["name"]
-    if isinstance(original, _LogBody):
-        generated = {key: body.pop(key) for key in original.generated if key in body}
-        generated.update(original.overrides)
-        level = generated.get("levelno")
-        label = generated.get("levelname")
-        if level == 5 and label == "TRACE":
-            severity = SeverityNumber.TRACE
-        elif type(level) is int and level >= logging.DEBUG:
-            band, step = divmod(level, 10)
-            severity = SeverityNumber(min(band * 4 + min(step + 1, 4), 24))
-        if severity is not None:
-            del generated["levelno"]
-        if isinstance(label, str):
-            text = generated.pop("levelname")
-        if isinstance(generated.get("message"), str):
-            content = generated.pop("message")
-        if original.function and not original.function.startswith("<"):
-            attrs["code.function.name"] = original.function
-        if isinstance(generated.get("stack_info"), str):
-            attrs["code.stacktrace"] = generated.pop("stack_info")
-        if isinstance(generated.get("exc_text"), str):
-            attrs["exception.stacktrace"] = generated.pop("exc_text")
-        for key, mapped in (
-            ("exc_type", "exception.type"),
-            ("exc_message", "exception.message"),
-        ):
-            if isinstance(generated.get(key), str):
-                attrs[mapped] = generated.pop(key)
-        for key, value in generated.items():
-            body.setdefault(key, value)
-    if origin is not None and origin.span_event is not None:
-        extra = body if origin.span_event else body.get("attributes")
+    level = body.get("levelno")
+    label = body.get("levelname")
+    if level == 5 and label == "TRACE":
+        severity = SeverityNumber.TRACE
+    elif type(level) is int and level >= logging.DEBUG:
+        band, step = divmod(level, 10)
+        severity = SeverityNumber(min(band * 4 + min(step + 1, 4), 24))
+    if severity is not None:
+        del body["levelno"]
+    if isinstance(label, str) and (
+        severity is not None or label in logging.getLevelNamesMapping() or label == "TRACE"
+    ):
+        text = body.pop("levelname")
+    if isinstance(body.get("message"), str):
+        content = body.pop("message")
+    if isinstance(local.get("function"), str):
+        attrs["code.function.name"] = local.pop("function")
+    if isinstance(body.get("stack_info"), str):
+        attrs["code.stacktrace"] = body.pop("stack_info")
+    if isinstance(body.get("exc_text"), str):
+        attrs["exception.stacktrace"] = body.pop("exc_text")
+        if isinstance(body.get("exc_type"), str):
+            attrs["exception.type"] = body.pop("exc_type")
+        if isinstance(body.get("exc_message"), str):
+            attrs["exception.message"] = body.pop("exc_message")
+    if is_span or is_event:
+        extra = body if is_event else body.get("attributes")
         if isinstance(extra, Mapping):
             remaining = {}
             for key, value in extra.items():
                 prefix, _, field = key.partition(".")
                 if (
                     key not in {"", "body", "source", "context", "body.attributes"}
-                    and not (prefix == "body" and origin.span_event is False and field in body)
+                    and not (prefix == "body" and is_span and field in body)
                     and not (prefix == "source" and field in local)
                     and not (prefix == "context" and field in fields)
                 ):
                     attrs[key] = value
                 else:
                     remaining[key] = value
-            if origin.span_event:
+            if is_event:
                 body = remaining
             elif remaining:
                 body["attributes"] = remaining
             else:
                 body.pop("attributes", None)
-        if (
-            not origin.span_event
-            and origin.dropped_attributes
-            and body.get("dropped_attributes_count") == origin.dropped_attributes
-        ):
+        if is_span and dropped:
             del body["dropped_attributes_count"]
     location = source.get("code_location")
     if isinstance(location, str):
@@ -188,8 +197,6 @@ def _encode(event: Event, resource: Resource | None):
         _, colon, suffix = path.rpartition(":")
         ambiguous = colon and (not suffix or suffix.isdecimal())
         if path.strip() and not ambiguous and (number := _positive_int(line)):
-            if isinstance(original, _LogBody) and original.pathname:
-                path = original.pathname
             attrs.setdefault("code.file.path", path)
             attrs.setdefault("code.line.number", number)
             if attrs["code.file.path"] == path and attrs["code.line.number"] == number:
@@ -205,10 +212,12 @@ def _encode(event: Event, resource: Resource | None):
     whole, _, fraction = instant[:-6].partition(".")
     timestamp = datetime.fromisoformat(whole + instant[-6:])
     context = _NO_SPAN
-    if identity := _trace(source):
+    if identity := _trace(event):
         trace_id, span_id, flags = identity
-        if origin is not None and origin.span_event is False and body.get("trace_flags") == flags:
+        if is_span and body.get("trace_flags") == flags:
             del body["trace_flags"]
+        elif is_event:
+            del local["trace_flags"]
         span = NonRecordingSpan(SpanContext(trace_id, span_id, False, TraceFlags(flags)))
         context = set_span_in_context(span, Context())
         if fields.get("trace_id") == f"{trace_id:032x}":
@@ -218,10 +227,11 @@ def _encode(event: Event, resource: Resource | None):
     for group, values in (("body", body), ("source", local), ("context", fields)):
         for key, value in values.items():
             attrs.setdefault(f"{group}.{key}", value)
+    nanos = int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0"))
     record = LogRecord(
         context=context,
-        timestamp=int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0")),
-        observed_timestamp=source.observed_ns if isinstance(source, _Source) else None,
+        timestamp=nanos,
+        observed_timestamp=nanos,
         event_name=event["name"],
         severity_number=severity,
         severity_text=text,
@@ -230,12 +240,8 @@ def _encode(event: Event, resource: Resource | None):
     )
     limits = LogRecordLimits(max_log_record_attributes=len(attrs))
     entry = ReadWriteLogRecord(record, resource, scope, limits)
-    if (
-        origin is not None
-        and origin.dropped_attributes
-        and isinstance(record.attributes, BoundedAttributes)
-    ):
-        record.attributes.dropped += origin.dropped_attributes
+    if dropped and isinstance(record.attributes, BoundedAttributes):
+        record.attributes.dropped += dropped
     return entry, scope
 
 

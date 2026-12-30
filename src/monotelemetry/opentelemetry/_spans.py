@@ -1,33 +1,29 @@
-from weakref import WeakSet
-
 from opentelemetry.sdk.trace import SpanProcessor
 
-from .. import _core
-from .._core import Event, _activate, _current_emitter, context
-from ._context import _capture, _CapturedSource, _enrich, _suppressed
-
-_processors: WeakSet["SpanEventProcessor"] = WeakSet()
+from .._core import _activate, _current_emitter, context
+from ._context import _capture, _suppressed
 
 
-def _correlate(event: Event) -> Event:
-    return _enrich(event) if _processors else event
-
-
-def _source(span, attributes, *, event=False):
+def _source(span, attributes, *, event=None):
     scope = span.instrumentation_scope
-    source = _CapturedSource()
-    source.span_event = event
-    source.dropped_attributes = getattr(span, "dropped_attributes", 0)
+    source = {}
+    if event is not None:
+        source["trace_flags"] = int(span.get_span_context().trace_flags)
+    if event is not None and (count := getattr(event, "dropped_attributes", 0)):
+        source["dropped_attributes_count"] = count
     if scope:
         source["component"] = scope.name
-        source.scope = (
-            scope.name,
-            scope.version or "",
-            scope.schema_url or "",
-            dict(getattr(scope, "attributes", None) or {}),
-        )
+        if scope.version:
+            source["scope_version"] = scope.version
+        if scope.schema_url:
+            source["scope_schema_url"] = scope.schema_url
+        if getattr(scope, "attributes", None):
+            source["scope_attributes"] = dict(scope.attributes)
     if span.resource:
-        source.resource = span.resource.schema_url or "", dict(span.resource.attributes)
+        if span.resource.schema_url:
+            source["resource_schema_url"] = span.resource.schema_url
+        if span.resource.attributes:
+            source["resource"] = dict(span.resource.attributes)
     if attributes:
         path = attributes.get("code.file.path") or attributes.get("code.filepath")
         line = attributes.get("code.line.number") or attributes.get("code.lineno")
@@ -65,8 +61,7 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.shutdown()
         """
         self._contexts = {}
-        _processors.add(self)
-        _core._correlate = _correlate
+        self._closed = False
 
     def on_start(self, span, parent_context=None):
         """Save the emitter and context for later delivery when a span starts.
@@ -86,7 +81,7 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.shutdown()
         """
         emitter = _current_emitter()
-        if emitter is None or _suppressed() or self not in _processors:
+        if emitter is None or _suppressed() or self._closed:
             return
         identity = span.get_span_context()
         self._contexts[identity.trace_id, identity.span_id] = (emitter, context())
@@ -145,8 +140,7 @@ class SpanEventProcessor(SpanProcessor):
             _capture(emitter, "span", body, _source(span, span.attributes), start, span=identity)
             for item in span.events:
                 attrs = dict(item.attributes or {})
-                source = _source(span, attrs, event=True)
-                source.dropped_attributes = getattr(item, "dropped_attributes", 0)
+                source = _source(span, attrs, event=item)
                 _capture(emitter, item.name, attrs, source, item.timestamp, span=identity)
 
     def shutdown(self):
@@ -158,5 +152,5 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.add_span_processor(SpanEventProcessor())
         >>> provider.shutdown()
         """
-        _processors.discard(self)
+        self._closed = True
         self._contexts.clear()

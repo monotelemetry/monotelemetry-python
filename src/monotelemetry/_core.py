@@ -14,10 +14,6 @@ from typing import Any, NamedTuple, TypedDict, TypeVar, cast, overload
 from weakref import WeakSet
 
 
-class _Source(dict[str, Any]):
-    observed_ns: int
-
-
 class Event(TypedDict):
     """One occurrence with a UTC timestamp, name, per-event body, source and shared string fields.
 
@@ -65,7 +61,6 @@ _init_lock = threading.RLock()
 
 
 Sink = Callable[[Event], None]
-_correlate: Callable[[Event], Event] | None = None
 
 
 def _enabled(sink: Sink, name: str) -> bool:
@@ -274,6 +269,42 @@ class _Wrapper:
         target = self._select(event["name"])
         if target is not None:
             target(event)
+
+
+class MapSink(_Wrapper):
+    """Transform a record before the wrapped sink selects it by name."""
+
+    def __init__(self, sink: Sink, transform: Callable[[Event], Event]):
+        """Apply transform once before forwarding each event.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> sink = mtel.MapSink(events.append, lambda e: {**e, "name": "public"})
+        >>> with mtel.Emitter(sink=sink) as app:
+        ...     app.event("internal")
+        >>> events[0]["name"]
+        'public'
+        """
+        super().__init__(sink)
+        self._transform = transform
+
+    def enabled(self, name: str) -> bool:
+        """Defer name filtering until after the transformation.
+
+        >>> import monotelemetry as mtel
+        >>> mtel.MapSink(print, lambda e: e).enabled("internal")
+        True
+        """
+        return True
+
+    def _select(self, name: str) -> Sink:
+        return self._map
+
+    def _map(self, event: Event) -> None:
+        mapped = self._transform(event)
+        target = _select(self._sink, mapped["name"])
+        if target is not None:
+            target(mapped)
 
 
 class FilterSink(_Wrapper):
@@ -692,12 +723,8 @@ def _emit(
             if component == "__main__":
                 component = os.path.splitext(file)[0]
             source = {"component": component, "code_location": f"{file}:{frame.f_lineno}"}
-        origin = source if isinstance(source, _Source) else _Source(source)
-        origin.update(emitter._source)
-        origin.observed_ns = time_ns()
-        seconds, nanos = divmod(
-            origin.observed_ns if timestamp_ns is None else timestamp_ns, 1_000_000_000
-        )
+        origin = {**source, **emitter._source}
+        seconds, nanos = divmod(time_ns() if timestamp_ns is None else timestamp_ns, 1_000_000_000)
         instant = datetime.fromtimestamp(seconds, UTC)
         timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
         record = Event(
@@ -707,6 +734,4 @@ def _emit(
             source=origin,
             context=context() if fields is None else fields,
         )
-        if fields is None and _correlate is not None:
-            record = _correlate(record)
         target(record)

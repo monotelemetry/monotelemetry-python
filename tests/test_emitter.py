@@ -12,7 +12,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 import monotelemetry as mtel
-from monotelemetry.opentelemetry import SpanEventProcessor
+from monotelemetry.opentelemetry import SpanContextSink, SpanEventProcessor
 
 
 def test_local_emitter_precedence_and_restoration(init_emitter):
@@ -422,15 +422,16 @@ def test_terminal_lines_from_concurrent_publishers(capsys):
         assert ' service="comments"' in row
 
 
-def test_native_events_follow_unsampled_spans_without_changing_baggage():
+def test_only_wrapped_sinks_follow_unsampled_spans_without_changing_baggage():
     events = []
+    plain = []
     provider = TracerProvider(sampler=ALWAYS_OFF)
     processor = SpanEventProcessor()
     provider.add_span_processor(processor)
     tracer = provider.get_tracer("storage")
     try:
         with (
-            mtel.Emitter(sink=events.append) as app,
+            mtel.Emitter(sink=mtel.MultiSink(SpanContextSink(events.append), plain.append)) as app,
             app.scope(file_id="F42"),
             tracer.start_as_current_span("read") as parent,
         ):
@@ -459,5 +460,34 @@ def test_native_events_follow_unsampled_spans_without_changing_baggage():
         {**ids, "span_id": f"{inner.span_id:016x}"},
         {**fields, "trace_id": "explicit"},
         ids,
+        ids,
+    ]
+    assert [event["context"] for event in plain] == [
+        fields,
+        fields,
+        {**fields, "trace_id": "explicit"},
+        fields,
         fields,
     ]
+
+
+def test_map_selects_by_transformed_name_and_drains_the_wrapped_sink():
+    calls = []
+
+    class Output:
+        def __call__(self, event):
+            calls.append(event["name"])
+
+        def flush(self):
+            calls.append("flush")
+
+        def close(self):
+            calls.append("close")
+
+    output = mtel.FilterSink.by_name(Output(), lambda name: name == "public")
+    sink = mtel.MapSink(output, lambda event: {**event, "name": event["body"]["alias"]})
+    with mtel.Emitter(sink=sink) as app:
+        app.event("internal", alias="public")
+        app.event("public", alias="internal")
+        app.flush()
+    assert calls == ["public", "flush", "close"]
