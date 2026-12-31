@@ -3,21 +3,20 @@
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
-from ._propagation import Propagation as _Propagation
+from . import _propagation
 
 
 class ASGI:
     """Wrap an ASGI application to bind incoming context on HTTP and WebSocket requests."""
 
-    def __init__(self, app, *, propagation: _Propagation | None = None):
-        """Wrap the application with an optional propagation policy.
+    def __init__(self, app):
+        """Wrap an ASGI application before serving trusted requests.
 
         >>> from fastapi import FastAPI
         >>> from monotelemetry.http import ASGI
         >>> app = ASGI(FastAPI())
         """
         self.app = app
-        self.propagation = propagation or _Propagation()
 
     async def __call__(self, scope, receive, send):
         """Run the application with incoming headers bound until the call finishes.
@@ -36,14 +35,14 @@ class ASGI:
         headers = (
             (key.decode("latin-1"), value.decode("latin-1")) for key, value in scope["headers"]
         )
-        with self.propagation.receive(headers):
+        with _propagation.receive(headers):
             return await self.app(scope, receive, send)
 
 
 class WSGI:
     """Bind incoming context for a WSGI request, including response iteration."""
 
-    def __init__(self, app, *, propagation: _Propagation | None = None):
+    def __init__(self, app):
         """Wrap a WSGI application before serving trusted requests.
 
         >>> from flask import Flask
@@ -52,7 +51,6 @@ class WSGI:
         >>> app.wsgi_app = WSGI(app.wsgi_app)
         """
         self.app = app
-        self.propagation = propagation or _Propagation()
 
     def __call__(self, environ, start_response):
         """Yield response chunks with the request context active.
@@ -69,7 +67,7 @@ class WSGI:
             for name in ("BAGGAGE", "TRACEPARENT", "TRACESTATE")
             if "HTTP_" + name in environ
         )
-        with self.propagation.receive(headers):
+        with _propagation.receive(headers):
             response = self.app(environ, start_response)
             try:
                 for chunk in response:
@@ -80,7 +78,6 @@ class WSGI:
 
 
 def httpx_hooks(
-    propagation: _Propagation | None = None,
     *,
     asynchronous: bool = False,
     origin: str | None = None,
@@ -94,8 +91,6 @@ def httpx_hooks(
     ...     assert client.event_hooks["request"]
     """
     from httpx import URL
-
-    propagation = propagation or _Propagation()
 
     target = None
     if origin is not None:
@@ -119,7 +114,7 @@ def httpx_hooks(
                     request.headers.pop(key, None)
                 else:
                     request.headers[key] = before
-        added = propagation.inject_headers(request.headers.multi_items())
+        added = _propagation.inject_headers(request.headers.multi_items())
         request.extensions["monotelemetry.injected"] = {
             key: (request.headers.get(key), value) for key, value in added.items()
         }
@@ -131,7 +126,7 @@ def httpx_hooks(
     return {"request": [async_inject if asynchronous else inject]}
 
 
-def mount_requests(session, origin: str, propagation: _Propagation | None = None) -> None:
+def mount_requests(session, origin: str) -> None:
     """Enable context propagation on a requests session for one trusted origin.
 
     >>> import requests
@@ -139,7 +134,6 @@ def mount_requests(session, origin: str, propagation: _Propagation | None = None
     >>> with requests.Session() as session:
     ...     mount_requests(session, "https://index.internal")
     """
-    propagation = propagation or _Propagation()
     target = urlsplit(origin)
     if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
         raise ValueError("Expected an HTTP origin")
@@ -177,7 +171,7 @@ def mount_requests(session, origin: str, propagation: _Propagation | None = None
         def send(self, request, **options):
             if getattr(request, "_mtel_cross_origin", False):
                 return self.adapter.send(request, **options)
-            added = propagation.inject_headers(request.headers.items())
+            added = _propagation.inject_headers(request.headers.items())
             if added:
                 request = request.copy()
                 request.headers.update(added)

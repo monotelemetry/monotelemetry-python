@@ -21,7 +21,7 @@ def test_local_emitter_precedence_and_restoration(init_emitter):
     other = mtel.Emitter("audit", sink=audit.append)
     with mtel.scope(file_id="F42"):
         with worker.scope():
-            assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
+            assert mtel.inject_headers() == {"baggage": "file_id=F42"}
             mtel.event("start", emitter="sensor")
             init_emitter("default", sink=global_events.append)
             other.event("explicit")
@@ -222,9 +222,7 @@ def test_fanout_checks_names_before_building_and_filters_each_branch():
         mtel.FilterSink.by_name(accepted.append, lambda name: name == "posted"),
     )
     emitter = mtel.Emitter("app", sink=sink)
-    with mtel.Propagation().receive(
-        [("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]
-    ):
+    with mtel.receive([("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]):
         emitter.event("skipped", error=Failure("skipped"))
         assert not formatted
         emitter.event("posted", error=Failure("posted"))
@@ -440,7 +438,7 @@ def test_only_wrapped_sinks_follow_unsampled_spans_without_changing_baggage():
                 mtel.event("cache.miss")
                 with mtel.scope(trace_id="explicit"):
                     app.event("explicit")
-                assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
+                assert mtel.inject_headers() == {"baggage": "file_id=F42"}
             second = SpanEventProcessor()
             processor.shutdown()
             processor.shutdown()

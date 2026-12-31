@@ -40,7 +40,7 @@ def test_trace_pair_is_scoped_to_the_request_and_output():
             ),
         ]
         await ASGI(app)({"type": "http", "headers": headers}, None, None)
-        assert mtel.Propagation().inject_headers() == {}
+        assert mtel.inject_headers() == {}
 
     async def main():
         await asyncio.gather(run("1234"), run("6789"))
@@ -57,7 +57,6 @@ def test_trace_pair_is_scoped_to_the_request_and_output():
 
 
 def test_trace_fields_in_baggage_are_independent():
-    p = mtel.Propagation()
     headers = {
         "baggage": "spanId=app,trace_id=custom;flag,traceparent=local,tracestate=opaque",
         "traceparent": PARENT,
@@ -65,134 +64,125 @@ def test_trace_fields_in_baggage_are_independent():
     }
     events = []
     emitter = mtel.Emitter("comments", sink=mtel.TraceIdSink(events.append))
-    with p.receive(headers):
+    with mtel.receive(headers):
         emitter.event("comment.posted")
-        assert p.inject_headers() == headers
+        assert mtel.inject_headers() == headers
         assert events[0]["context"]["trace_id"] == "custom"
 
 
 def test_invalid_and_existing_headers():
-    p = mtel.Propagation()
     for header in [PARENT + "-extra", PARENT.replace(PARENT[3:35], "0" * 32), ""]:
-        with p.receive([("traceparent", header), ("tracestate", "v=1")]):
-            assert p.inject_headers() == {}
-    with p.receive([("traceparent", PARENT), ("tracestate", "v=1,v=2")]):
-        assert p.inject_headers() == {"traceparent": PARENT}
-        assert p.inject_headers([("Traceparent", "existing")]) == {}
+        with mtel.receive([("traceparent", header), ("tracestate", "v=1")]):
+            assert mtel.inject_headers() == {}
+    with mtel.receive([("traceparent", PARENT), ("tracestate", "v=1,v=2")]):
+        assert mtel.inject_headers() == {"traceparent": PARENT}
+        assert mtel.inject_headers([("Traceparent", "existing")]) == {}
 
 
 def test_future_trace_version_and_vendor_state():
-    p = mtel.Propagation()
     future = "01-" + PARENT[3:] + "-extension"
     state = "a=one, ,1@vendor=two"
-    with p.receive([("traceparent", future), ("tracestate", state)]):
-        assert p.inject_headers() == {"traceparent": future, "tracestate": state}
+    with mtel.receive([("traceparent", future), ("tracestate", state)]):
+        assert mtel.inject_headers() == {"traceparent": future, "tracestate": state}
     for invalid in ["a =one", "a=one,a=two", "a=one\n"]:
-        with p.receive([("traceparent", future), ("tracestate", invalid)]):
-            assert p.inject_headers() == {"traceparent": future}
+        with mtel.receive([("traceparent", future), ("tracestate", invalid)]):
+            assert mtel.inject_headers() == {"traceparent": future}
 
 
 def test_injection_requires_room_for_all_missing_members():
-    p = mtel.Propagation()
     members = [f"k{i}=x" for i in range(63)]
-    with p.receive({"traceparent": PARENT}), mtel.scope(a="1", b="="):
+    with mtel.receive({"traceparent": PARENT}), mtel.scope(a="1", b="="):
         existing = [("baggage", ",".join(members[:-1])), ("baggage", members[-1])]
-        assert p.inject_headers(existing) == {"traceparent": PARENT}
+        assert mtel.inject_headers(existing) == {"traceparent": PARENT}
         members[0] = "a=;origin=edge"
-        full = p.inject_headers({"baggage": ",".join(members)})
+        full = mtel.inject_headers({"baggage": ",".join(members)})
         assert full["baggage"] == ",".join(members) + ",b=%3D"
-        assert p.inject_headers(full) == {}
+        assert mtel.inject_headers(full) == {}
 
         suffix = ",a=1,b=%3D"
         prefix = "x=" + "z" * (8192 - 2 - len(suffix))
-        assert p.inject_headers({"baggage": prefix})["baggage"] == prefix + suffix
-        assert p.inject_headers({"baggage": prefix + "z"}) == {"traceparent": PARENT}
+        assert mtel.inject_headers({"baggage": prefix})["baggage"] == prefix + suffix
+        assert mtel.inject_headers({"baggage": prefix + "z"}) == {"traceparent": PARENT}
         with mtel.scope(c="x" * 8193):
-            assert p.inject_headers() == {"traceparent": PARENT}
+            assert mtel.inject_headers() == {"traceparent": PARENT}
 
 
 def test_combined_header_limits_and_bad_encoding():
-    p = mtel.Propagation()
     full = ",".join(f"k{i}=ok" for i in range(64))
-    with p.receive({"Baggage": full}):
+    with mtel.receive({"Baggage": full}):
         assert len(mtel.context()) == 64
-    with p.receive([("baggage", full), ("baggage", "more=1")]):
+    with mtel.receive([("baggage", full), ("baggage", "more=1")]):
         assert not mtel.context()
     wide = "b=" + "中" * 3000
-    with p.receive([("baggage", "a=1"), ("baggage", wide)]):
+    with mtel.receive([("baggage", "a=1"), ("baggage", wide)]):
         assert not mtel.context()
     with mtel.scope(user="U7"):
-        assert p.inject_headers({"baggage": wide}) == {}
-    with p.receive({"baggage": "valid=1,bad=%ZZ,utf=%FF"}):
+        assert mtel.inject_headers({"baggage": wide}) == {}
+    with mtel.receive({"baggage": "valid=1,bad=%ZZ,utf=%FF"}):
         assert mtel.context() == {"valid": "1", "utf": "\ufffd"}
     state = "," + ",".join(f"k{i}={'x' * 20}" for i in range(32))
-    with p.receive([("traceparent", PARENT), ("tracestate", state)]):
-        assert p.inject_headers()["tracestate"] == state
+    with mtel.receive([("traceparent", PARENT), ("tracestate", state)]):
+        assert mtel.inject_headers()["tracestate"] == state
 
 
 def test_baggage_merges_into_a_single_outgoing_header():
-    p = mtel.Propagation()
     existing = [("baggage", "tenant=;origin=edge"), ("Baggage", "team=a")]
-    assert p.inject_headers(existing) == {"baggage": "tenant=;origin=edge,team=a"}
+    assert mtel.inject_headers(existing) == {"baggage": "tenant=;origin=edge,team=a"}
     request = httpx.Request("GET", "http://internal/next", headers=existing)
     httpx_hooks()["request"][0](request)
     assert request.headers.get_list("baggage") == ["tenant=;origin=edge,team=a"]
     with mtel.scope(tenant="local", user="U7"):
-        merged = p.inject_headers(existing)
+        merged = mtel.inject_headers(existing)
         assert merged == {"baggage": "tenant=;origin=edge,team=a,user=U7"}
-        assert p.inject_headers(merged) == {}
+        assert mtel.inject_headers(merged) == {}
 
 
 def test_byte_headers_preserve_existing_members_and_opaque_values():
-    p = mtel.Propagation()
-    with p.receive({"baggage": b"user_id=U7", "traceparent": PARENT.encode("ascii")}):
+    with mtel.receive({"baggage": b"user_id=U7", "traceparent": PARENT.encode("ascii")}):
         assert mtel.context() == {"user_id": "U7"}
-        assert p.inject_headers({"Baggage": b"user_id=;own", "Traceparent": b""}) == {}
-        assert p.inject_headers({"Baggage": b"opaque=\xff"}) == {"traceparent": PARENT}
+        assert mtel.inject_headers({"Baggage": b"user_id=;own", "Traceparent": b""}) == {}
+        assert mtel.inject_headers({"Baggage": b"opaque=\xff"}) == {"traceparent": PARENT}
 
 
 def test_baggage_properties_follow_inherited_fields_only():
-    p = mtel.Propagation()
     header = "post_id=P42;origin=edge;flag;tag=a%3Bb;tag=,user_id=U7;vendor=a=b"
     fields = {"post_id": "P42", "user_id": "U7"}
     rows = []
     app = mtel.Emitter("comments", sink=rows.append)
-    with p.receive([("baggage", header)]):
+    with mtel.receive([("baggage", header)]):
         assert mtel.context() == fields
         app.event("comment.posted")
         assert rows[0]["context"] == fields
         for value in ("P42", "P43"):
             with mtel.scope(post_id=value):
-                assert p.inject_headers()["baggage"] == f"post_id={value},user_id=U7;vendor=a=b"
-        with p.receive([("baggage", "post_id=P9;other,extra=1;flag")]):
-            assert p.inject_headers()["baggage"] == "extra=1;flag," + header
-        assert p.inject_headers({"Baggage": "post_id=explicit;manual"}) == {
+                assert mtel.inject_headers()["baggage"] == f"post_id={value},user_id=U7;vendor=a=b"
+        with mtel.receive([("baggage", "post_id=P9;other,extra=1;flag")]):
+            assert mtel.inject_headers()["baggage"] == "extra=1;flag," + header
+        assert mtel.inject_headers({"Baggage": "post_id=explicit;manual"}) == {
             "baggage": "post_id=explicit;manual,user_id=U7;vendor=a=b"
         }
-        assert p.inject_headers()["baggage"] == header
-    assert p.inject_headers() == {}
+        assert mtel.inject_headers()["baggage"] == header
+    assert mtel.inject_headers() == {}
 
 
 def test_baggage_property_validation_and_budget():
-    p = mtel.Propagation()
     raw = "a=1;old,b=2; flag ; k = v ,c=3;bad name,d=4;q=%ZZ,e=5;x=bad\nvalue"
-    with p.receive([("baggage", raw), ("baggage", "a=2,b=3;")]):
-        assert p.inject_headers()["baggage"] == "a=2,b=2;flag;k=v"
+    with mtel.receive([("baggage", raw), ("baggage", "a=2,b=3;")]):
+        assert mtel.inject_headers()["baggage"] == "a=2,b=2;flag;k=v"
     raw = "a=1;v=" + "x" * (8192 - 6)
-    with p.receive([("baggage", raw)]):
-        assert p.inject_headers()["baggage"] == raw
-        assert p.inject_headers({"baggage": "b=2"}) == {}
-    with p.receive({"baggage": raw + "x"}):
+    with mtel.receive([("baggage", raw)]):
+        assert mtel.inject_headers()["baggage"] == raw
+        assert mtel.inject_headers({"baggage": "b=2"}) == {}
+    with mtel.receive({"baggage": raw + "x"}):
         assert not mtel.context()
 
 
 def test_headers_round_trip_between_emitters():
     records = []
     app = mtel.Emitter("indexer", sink=records.append)
-    propagation = mtel.Propagation()
     with mtel.scope(file_id="F=42"):
-        headers = propagation.inject_headers({"traceparent": PARENT})
-    with propagation.receive(headers):
+        headers = mtel.inject_headers({"traceparent": PARENT})
+    with mtel.receive(headers):
         app.event("file.indexed")
     assert records[0]["context"] == {"file_id": "F=42"}
     assert not mtel.context()
@@ -213,13 +203,12 @@ def test_forwarding_is_independent_of_active_spans():
             otel.SpanContextSink(mtel.TraceIdSink(second.append)),
         )
     )
-    wire = mtel.Propagation()
     headers = {"traceparent": PARENT, "tracestate": "vendor=1", "baggage": "post_id=P42"}
     span = SpanContext(123, 17, False, TraceFlags(1))
-    with wire.receive(headers), use_span(NonRecordingSpan(span)):
+    with mtel.receive(headers), use_span(NonRecordingSpan(span)):
         app.event("comment.posted")
-        assert wire.inject_headers() == headers
-        assert wire.inject_headers({"Traceparent": "owned"}) == {"baggage": "post_id=P42"}
+        assert mtel.inject_headers() == headers
+        assert mtel.inject_headers({"Traceparent": "owned"}) == {"baggage": "post_id=P42"}
         with mtel.scope(trace_id=""):
             app.event("comment.edited")
         with mtel.scope(span_id="other"):
@@ -259,10 +248,9 @@ import monotelemetry as mtel
 
 events = []
 app = mtel.Emitter(sink=mtel.TraceIdSink(events.append))
-wire = mtel.Propagation()
-with wire.receive({"baggage": "post_id=P42"}):
+with mtel.receive({"baggage": "post_id=P42"}):
     app.event("comment.posted")
-    assert wire.inject_headers() == {"baggage": "post_id=P42"}
+    assert mtel.inject_headers() == {"baggage": "post_id=P42"}
 assert events[0]["context"] == {"post_id": "P42"}
 assert "opentelemetry.trace" not in sys.modules
 assert "opentelemetry.context" not in sys.modules

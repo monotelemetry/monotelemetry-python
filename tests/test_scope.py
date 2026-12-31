@@ -41,18 +41,17 @@ def test_scope_decorator_method_binds_only_selected_parameters_to_the_local_emit
 
 
 def test_scope_decorator_restores_shadowed_baggage_on_error():
-    propagation = mtel.Propagation()
 
     @mtel.scope("file_id")
     def upload(file_id):
-        assert propagation.inject_headers() == {"baggage": "file_id=F42,project_id=P7;shared"}
+        assert mtel.inject_headers() == {"baggage": "file_id=F42,project_id=P7;shared"}
         raise OSError("save failed")
 
     headers = {"baggage": "file_id=outer;local,project_id=P7;shared"}
-    with propagation.receive(headers):
+    with mtel.receive(headers):
         with pytest.raises(OSError, match="save failed"):
             upload(file_id="F42")
-        assert propagation.inject_headers() == headers
+        assert mtel.inject_headers() == headers
 
 
 def test_async_scope_inherits_on_execution_and_follows_child_tasks():

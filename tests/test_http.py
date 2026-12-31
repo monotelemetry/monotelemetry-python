@@ -96,7 +96,7 @@ def test_notifications_to_otlp(monkeypatch, init_emitter):
             self.end_headers()
 
     app = FastAPI()
-    app.add_middleware(ASGI, propagation=mtel.Propagation())
+    app.add_middleware(ASGI)
 
     @app.post("/notify/{recipient}")
     async def notify(recipient: str):
@@ -116,7 +116,6 @@ def test_notifications_to_otlp(monkeypatch, init_emitter):
         await asyncio.create_task(send())
         return mtel.context()
 
-    outgoing = mtel.Propagation()
     with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -127,7 +126,7 @@ def test_notifications_to_otlp(monkeypatch, init_emitter):
             )
             with otlp_sink() as sink, serve(app) as base:
                 emitter = init_emitter("notifications", sink=sink, service_instance_id="worker-1")
-                with httpx.Client(base_url=base, event_hooks=httpx_hooks(outgoing)) as client:
+                with httpx.Client(base_url=base, event_hooks=httpx_hooks()) as client:
                     with mtel.scope(user_id="U7", tenant_id="T9", request_id="R3"):
                         with mtel.scope(post_id="P42", comment_id="中文, = 50%"):
                             result = client.post("/notify/U2").json()
@@ -180,8 +179,7 @@ def test_parallel_requests_and_redirects(init_emitter):
     records = []
     init_emitter("comments", sink=records.append)
     app = FastAPI()
-    policy = mtel.Propagation()
-    app.add_middleware(ASGI, propagation=policy)
+    app.add_middleware(ASGI)
     external = FastAPI()
 
     @external.get("/external")
@@ -201,7 +199,7 @@ def test_parallel_requests_and_redirects(init_emitter):
     async def run():
         async with httpx.AsyncClient(
             base_url=base,
-            event_hooks=httpx_hooks(policy, asynchronous=True, origin=base),
+            event_hooks=httpx_hooks(asynchronous=True, origin=base),
             follow_redirects=True,
         ) as client:
 
@@ -245,7 +243,7 @@ def test_requests_session_mounts_on_one_origin_only():
         return request.headers.get("baggage")
 
     with serve(internal) as base, serve(external) as other, requests.Session() as client:
-        mount_requests(client, base, mtel.Propagation())
+        mount_requests(client, base)
         with mtel.scope(product_id="P42", user_id="U7"):
             assert client.get(base + "/local", timeout=5).json() == "product_id=P42,user_id=U7"
             headers = {"Baggage": b"user_id=;origin=app"}
@@ -257,8 +255,7 @@ def test_requests_session_mounts_on_one_origin_only():
 
 def test_flask_stream_and_custom_otlp_path(init_emitter):
     app = Flask(__name__)
-    policy = mtel.Propagation()
-    app.wsgi_app = WSGI(app.wsgi_app, propagation=policy)
+    app.wsgi_app = WSGI(app.wsgi_app)
     records = []
 
     @app.get("/comments")
@@ -287,7 +284,7 @@ def test_flask_stream_and_custom_otlp_path(init_emitter):
         try:
             with otlp_sink(base + "/ingest/logs") as sink, requests.Session() as client:
                 init_emitter("comments", sink=sink)
-                mount_requests(client, base, policy)
+                mount_requests(client, base)
                 with mtel.scope(post_id="P42"):
                     response = client.get(base + "/comments", timeout=5)
                     assert response.text == "firstsecond"
@@ -1191,7 +1188,7 @@ def test_redirects_strip_all_propagation_headers_until_the_chain_ends():
         httpx.Client(event_hooks=httpx_hooks(), follow_redirects=True) as client,
     ):
         mount_requests(session, base)
-        with mtel.Propagation().receive(headers.items()):
+        with mtel.receive(headers.items()):
             for send in (client.get, session.get):
                 assert send(base + "/start", timeout=5).json() == "ok"
                 assert observed == [headers, {}, {}]

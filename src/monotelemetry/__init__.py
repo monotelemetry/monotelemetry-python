@@ -18,11 +18,11 @@ from ._logging import LoggingHandler
 from ._terminal import TerminalSink
 
 if TYPE_CHECKING:
-    from ._propagation import Propagation, TraceIdSink
+    from ._propagation import TraceIdSink, inject_headers, receive
 
 
 def __getattr__(name: str):
-    if name in ("Propagation", "TraceIdSink"):
+    if name in ("TraceIdSink", "inject_headers", "receive"):
         from . import _propagation
 
         return getattr(_propagation, name)
@@ -37,11 +37,12 @@ __all__ = [
     "LoggingHandler",
     "MapSink",
     "MultiSink",
-    "Propagation",
     "TerminalSink",
     "TraceIdSink",
     "context",
     "event",
     "init",
+    "inject_headers",
+    "receive",
     "scope",
 ]
