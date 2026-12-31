@@ -365,7 +365,9 @@ class Emitter(AbstractContextManager["Emitter"]):
         """Create an independent emitter. Extra keyword arguments become source fields.
 
         A custom sink should treat the event as read-only and copy any nested data
-        it needs after returning.
+        it needs after returning. Use MapSink and FilterSink to customize an existing
+        destination so the emitter can drain it. A custom sink manages its own buffers
+        in flush() and close() and leaves caller-provided clients and streams open.
 
         >>> import monotelemetry as mtel
         >>> events = []

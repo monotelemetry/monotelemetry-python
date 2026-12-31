@@ -225,16 +225,21 @@ def test_shared_database_sink_stays_open_for_the_last_emitter(close_default_firs
         )
         first, last = (app, worker) if close_default_first else (worker, app)
         with mtel.scope(file_id="F42"):
-            mtel.event("file.uploaded")
             worker.event("file.indexed")
+            worker.flush()
+            assert db.execute("SELECT name FROM events").fetchall() == [("file.indexed",)]
+            mtel.event("file.uploaded")
             first.close()
             first.close()
             assert db.execute("SELECT count(*) FROM events").fetchone() == (2,)
             last.event("file.updated")
             last.close()
+        assert not capfd.readouterr().err
         rows = db.execute("SELECT name, context.file_id FROM events ORDER BY name").fetchall()
         assert rows == [("file.indexed", "F42"), ("file.updated", "F42"), ("file.uploaded", "F42")]
         assert db.execute("""
             SELECT source.service_version FROM events WHERE name = 'file.uploaded'
         """).fetchone() == ("2.4.1",)
-        assert not capfd.readouterr().err
+        sink(COMMENT)
+        sink.flush()
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (3,)
