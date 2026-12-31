@@ -1,7 +1,8 @@
 """Write event batches to DuckDB. Create the table before recording."""
 
-from duckdb import DuckDBPyConnection
+from duckdb import CatalogException, DuckDBPyConnection
 
+from ._core import _warn
 from ._database import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_QUEUE_SIZE,
@@ -42,4 +43,13 @@ class DuckDBSink(BatchSink):
         super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
 
     def _write(self, rows: list[str]) -> None:
-        self._connection.execute(self._insert, [json_array(rows)])
+        try:
+            self._connection.execute(self._insert, [json_array(rows)])
+        except CatalogException as exc:
+            message = str(exc)
+            if (
+                not message.startswith("Catalog Error: Table with name ")
+                or "does not exist" not in message
+            ):
+                raise
+            _warn("DuckDBSink batch write failed (table does not exist)", len(rows))

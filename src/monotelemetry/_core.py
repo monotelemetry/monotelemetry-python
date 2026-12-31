@@ -32,24 +32,6 @@ class Event(TypedDict):
     context: dict[str, str]
 
 
-def add_context(event: Event, key: str, value: str) -> Event:
-    """Fill a missing, non-empty context key. Existing values win.
-
-    >>> import monotelemetry as mtel
-    >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
-    ...                     body={}, source={}, context={})
-    >>> tagged = mtel.add_context(record, "file_id", "F42")
-    >>> tagged["context"], record["context"]
-    ({'file_id': 'F42'}, {})
-    """
-    fields = event["context"]
-    if key == "" or key in fields:
-        return event
-    if not isinstance(key, str) or not isinstance(value, str):
-        raise TypeError("Context keys and values must be strings")
-    return {**event, "context": {**fields, key: value}}
-
-
 class _Bindings(NamedTuple):
     values: dict[str, str]
     metadata: dict[str, str]
@@ -112,15 +94,8 @@ class _Isolate:
             reason = type(exc).__name__
             try:
                 status = getattr(exc, "http_status", None)
-                sqlstate = getattr(exc, "sqlstate", None)
-                if self.batch_size and sqlstate in ("40001", "40P01"):
-                    reason += f" after retries, SQLSTATE {sqlstate}"
-                elif isinstance(status, int) and 400 <= status < 600:
+                if isinstance(status, int) and 400 <= status < 600:
                     reason = f"HTTP {status}"
-                elif reason in ("UndefinedTable", "CatalogException") and "does not exist" in str(
-                    exc
-                ):
-                    reason = "table does not exist"
                 elif isinstance(exc, TimeoutError):
                     reason = "write timed out"
                 elif isinstance(exc, ConnectionRefusedError):

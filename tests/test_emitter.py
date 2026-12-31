@@ -491,3 +491,17 @@ def test_map_selects_by_transformed_name_and_drains_the_wrapped_sink():
         app.event("public", alias="internal")
         app.flush()
     assert calls == ["public", "flush", "close"]
+
+
+def test_custom_sink_errors_do_not_imply_database_failures(capfd):
+    class CatalogException(Exception):
+        pass
+
+    def unavailable(event):
+        raise CatalogException("branch does not exist")
+
+    with mtel.Emitter(sink=unavailable) as app:
+        app.event("file.saved")
+    message = capfd.readouterr().err
+    assert "unavailable delivery failed (CatalogException)" in message
+    assert "does not exist" not in message

@@ -6,7 +6,8 @@ from functools import partial, wraps
 
 import grpc
 
-from .propagation import Propagation, _bind
+from ._propagation import Propagation as _Propagation
+from ._propagation import _bind
 
 
 class _CallContext:
@@ -31,14 +32,14 @@ class _AsyncContext(_CallContext):
 
 
 class _Server:
-    def __init__(self, propagation: Propagation | None = None):
+    def __init__(self, propagation: _Propagation | None = None):
         """Choose the propagator used to read incoming metadata.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.grpc import ServerInterceptor
         >>> interceptor = ServerInterceptor(mtel.Propagation())
         """
-        self.propagation = propagation or Propagation()
+        self.propagation = propagation or _Propagation()
 
     def _wrap(self, handler, scope):
         if not isinstance(handler, grpc.RpcMethodHandler):
@@ -132,14 +133,14 @@ class _Details(grpc.ClientCallDetails):
 
 
 class _Client:
-    def __init__(self, propagation: Propagation | None = None):
+    def __init__(self, propagation: _Propagation | None = None):
         """Choose the propagator used for outgoing RPCs.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.grpc import ClientInterceptor
         >>> interceptor = ClientInterceptor(mtel.Propagation())
         """
-        self.propagation = propagation or Propagation()
+        self.propagation = propagation or _Propagation()
 
     def _call(self, continuation, details, request):
         metadata = details.metadata or ()
@@ -239,7 +240,7 @@ class _StreamStream(_Client, grpc.aio.StreamStreamClientInterceptor):
 
 
 def aio_client_interceptors(
-    propagation: Propagation | None = None,
+    propagation: _Propagation | None = None,
 ) -> list[grpc.aio.ClientInterceptor]:
     """Return the four client interceptors required to cover all grpc.aio RPC shapes.
 

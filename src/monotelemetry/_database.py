@@ -2,7 +2,6 @@ import atexit
 import re
 from collections import deque
 from threading import Condition, Thread
-from time import sleep
 
 from ._core import Event, _delivering, _Isolate, _warn
 from ._json import _encode_event
@@ -24,8 +23,6 @@ def json_array(rows: list[str]) -> str:
 
 
 class BatchSink:
-    _retryable: tuple[type[Exception], ...] = ()
-
     def __init__(
         self,
         *,
@@ -132,14 +129,7 @@ class BatchSink:
                 rows = [self._pending.popleft() for _ in range(count)]
             size = sum(len(row) + 1 for row in rows)
             with _Isolate(self, "batch write failed", batch_size=count):
-                for delay in (0.05, 0.2, None):
-                    try:
-                        self._write(rows)
-                        break
-                    except self._retryable:
-                        if delay is None:
-                            raise
-                        sleep(delay)
+                self._write(rows)
             del rows
             with self._condition:
                 self._buffered -= size

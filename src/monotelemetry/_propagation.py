@@ -7,9 +7,7 @@ from contextvars import ContextVar
 from typing import cast
 from urllib.parse import quote, unquote
 
-from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper, add_context
-
-__all__ = ["Propagation", "TraceIdSink"]
+from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper
 
 _Headers = Mapping[str, str | bytes] | Iterable[tuple[str, str | bytes]]
 _VALID_KEY = re.compile(r"[a-zA-Z0-9!#$%&'*+.^_`|~-]+")
@@ -84,8 +82,9 @@ class TraceIdSink(_Wrapper):
 
     def _deliver(self, sink: Sink, event: Event) -> None:
         remote = _REMOTE.get()
-        if remote and "span_id" not in event["context"]:
-            event = add_context(event, "trace_id", remote[0][3:35])
+        fields = event["context"]
+        if remote and "trace_id" not in fields and "span_id" not in fields:
+            event = {**event, "context": {**fields, "trace_id": remote[0][3:35]}}
         sink(event)
 
 

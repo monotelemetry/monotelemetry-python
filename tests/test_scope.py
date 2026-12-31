@@ -17,8 +17,6 @@ def test_empty_context_keys_are_ignored_while_empty_values_shadow_parent_fields(
             upload()
         assert mtel.context() == {"file_id": "outer"}
     assert events[0]["context"] == {"file_id": ""}
-    assert mtel.add_context(events[0], "", "ignored") is events[0]
-    assert mtel.add_context(events[0], "file_id", "other")["context"] == {"file_id": ""}
 
 
 def test_scope_decorator_method_binds_only_selected_parameters_to_the_local_emitter():

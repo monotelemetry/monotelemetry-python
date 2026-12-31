@@ -8,25 +8,24 @@ from ._core import (
     FilterSink,
     MapSink,
     MultiSink,
-    add_context,
     context,
     event,
     init,
     scope,
 )
 from ._json import JSONSink
+from ._logging import LoggingHandler
 from ._terminal import TerminalSink
-from .logging import LoggingHandler
 
 if TYPE_CHECKING:
-    from .propagation import Propagation, TraceIdSink
+    from ._propagation import Propagation, TraceIdSink
 
 
 def __getattr__(name: str):
     if name in ("Propagation", "TraceIdSink"):
-        from . import propagation
+        from . import _propagation
 
-        return getattr(propagation, name)
+        return getattr(_propagation, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -41,7 +40,6 @@ __all__ = [
     "Propagation",
     "TerminalSink",
     "TraceIdSink",
-    "add_context",
     "context",
     "event",
     "init",

@@ -3,13 +3,13 @@
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
-from .propagation import Propagation
+from ._propagation import Propagation as _Propagation
 
 
 class ASGI:
     """Wrap an ASGI application to bind incoming context on HTTP and WebSocket requests."""
 
-    def __init__(self, app, *, propagation: Propagation | None = None):
+    def __init__(self, app, *, propagation: _Propagation | None = None):
         """Wrap the application with an optional propagation policy.
 
         >>> from fastapi import FastAPI
@@ -17,7 +17,7 @@ class ASGI:
         >>> app = ASGI(FastAPI())
         """
         self.app = app
-        self.propagation = propagation or Propagation()
+        self.propagation = propagation or _Propagation()
 
     async def __call__(self, scope, receive, send):
         """Run the application with incoming headers bound until the call finishes.
@@ -43,7 +43,7 @@ class ASGI:
 class WSGI:
     """Bind incoming context for a WSGI request, including response iteration."""
 
-    def __init__(self, app, *, propagation: Propagation | None = None):
+    def __init__(self, app, *, propagation: _Propagation | None = None):
         """Wrap a WSGI application before serving trusted requests.
 
         >>> from flask import Flask
@@ -52,7 +52,7 @@ class WSGI:
         >>> app.wsgi_app = WSGI(app.wsgi_app)
         """
         self.app = app
-        self.propagation = propagation or Propagation()
+        self.propagation = propagation or _Propagation()
 
     def __call__(self, environ, start_response):
         """Yield response chunks with the request context active.
@@ -80,7 +80,10 @@ class WSGI:
 
 
 def httpx_hooks(
-    propagation: Propagation | None = None, *, asynchronous: bool = False, origin: str | None = None
+    propagation: _Propagation | None = None,
+    *,
+    asynchronous: bool = False,
+    origin: str | None = None,
 ) -> dict[str, list[Callable[..., Awaitable[None] | None]]]:
     """Build HTTPX request hooks. Limit a shared client to a trusted origin and set asynchronous for AsyncClient.
 
@@ -92,7 +95,7 @@ def httpx_hooks(
     """
     from httpx import URL
 
-    propagation = propagation or Propagation()
+    propagation = propagation or _Propagation()
 
     target = None
     if origin is not None:
@@ -128,7 +131,7 @@ def httpx_hooks(
     return {"request": [async_inject if asynchronous else inject]}
 
 
-def mount_requests(session, origin: str, propagation: Propagation | None = None) -> None:
+def mount_requests(session, origin: str, propagation: _Propagation | None = None) -> None:
     """Enable context propagation on a requests session for one trusted origin.
 
     >>> import requests
@@ -136,7 +139,7 @@ def mount_requests(session, origin: str, propagation: Propagation | None = None)
     >>> with requests.Session() as session:
     ...     mount_requests(session, "https://index.internal")
     """
-    propagation = propagation or Propagation()
+    propagation = propagation or _Propagation()
     target = urlsplit(origin)
     if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
         raise ValueError("Expected an HTTP origin")

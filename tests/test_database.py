@@ -89,6 +89,18 @@ def test_only_confirmed_rollbacks_are_retried(error, capfd):
         assert [row["body"]["n"] for row in rows] == [1, 2]
 
 
+def test_postgres_reports_a_deadlock_only_after_retrying(capfd):
+    db = MagicMock(spec=Connection)
+    cursor = db.cursor.return_value.__enter__.return_value
+    cursor.execute.side_effect = DeadlockDetected("private data")
+    with mtel.Emitter("files", sink=PostgresSink(db)) as app:
+        app.event("saved")
+    assert cursor.execute.call_count == 3
+    message = capfd.readouterr().err
+    assert "deadlock after retries, SQLSTATE 40P01" in message
+    assert "batch size: 1" in message and "private data" not in message
+
+
 def test_repeated_write_failure_reports_once_across_batch_sizes(capfd):
     client = Mock(spec=Client)
     client.insert_rows_json.side_effect = ConnectionRefusedError("private data")

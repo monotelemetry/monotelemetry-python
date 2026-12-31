@@ -237,14 +237,12 @@ def test_forwarding_is_independent_of_active_spans():
     assert active[0]["context"] == second[0]["context"] == {"post_id": "P42", **pair}
     for rows in (plain, remote, active, first, second):
         assert rows[1]["context"] == {"post_id": "P42", "trace_id": ""}
+    assert remote[3]["context"] == {"post_id": "P42", "span_id": pair["span_id"]}
     for rows in (first, second):
         assert rows[2]["context"] == {"post_id": "P42", "span_id": "other"}
         assert rows[3]["context"] == {"post_id": "P42", **pair}
     assert remote[4]["context"] == {}
     assert first[4]["context"] == pair
-    extra = mtel.add_context(plain[0], "job", "J1")
-    assert mtel.add_context(extra, "job", "J2")["context"]["job"] == "J1"
-    assert "job" not in plain[0]["context"]
 
 
 def test_events_and_propagation_do_not_load_opentelemetry():
