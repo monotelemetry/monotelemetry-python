@@ -569,7 +569,7 @@ def scope(*names: str, **fields: str) -> _Scope | Callable[[_F], _F]:
     >>> import monotelemetry as mtel
     >>> @mtel.scope("file_id", channel="api")
     ... def index(file_id, pages):
-    ...     mtel.event("file.indexed", page_count=pages)
+    ...     mtel.event("file.indexed", pages=pages)
     >>> events = []
     >>> with mtel.Emitter("indexer", sink=events.append) as app, app.scope():
     ...     with mtel.scope(project_id="P7", file_id="outer"):
@@ -649,9 +649,9 @@ def event(name: str, /, **body: Any) -> None:
     >>> import monotelemetry as mtel
     >>> events = []
     >>> with mtel.init("uploads", sink=events.append), mtel.scope(file_id="F42"):
-    ...     mtel.event("file.indexed", page_count=3)
+    ...     mtel.event("file.indexed", pages=3)
     >>> events[0]["body"], events[0]["context"]
-    ({'page_count': 3}, {'file_id': 'F42'})
+    ({'pages': 3}, {'file_id': 'F42'})
     """
     emitter = _current_emitter()
     if emitter is not None:

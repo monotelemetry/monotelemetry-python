@@ -23,7 +23,7 @@ def test_scope_decorator_method_binds_only_selected_parameters_to_the_local_emit
     class Indexer:
         @mtel.scope("project_id", "file_id")
         def index(self, project_id, /, pages, *, file_id="default"):
-            mtel.event("file.indexed", page_count=pages)
+            mtel.event("file.indexed", pages=pages)
             return pages
 
     events = []

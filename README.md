@@ -21,12 +21,12 @@ sink = mtel.TerminalSink()
 with mtel.init("uploads", sink=sink):
     with mtel.scope(project_id="P7", file_id="F42"):
         mtel.event("file.uploaded", size_bytes=4096)
-        mtel.event("file.indexed", page_count=3)
+        mtel.event("file.indexed", pages=3)
 ```
 
 Run `python main.py`. Look for `file.uploaded` and `file.indexed` in the terminal. Both lines should include `project_id="P7"` and `file_id="F42"`.
 
-- **Body** describes one occurrence. Only the upload records `size_bytes` and only indexing records `page_count`.
+- **Body** describes one occurrence. Only the upload records `size_bytes` and only indexing records `pages`.
 - **Source** describes where the event came from. The emitter supplies `service`. The terminal hides source fields by default.
 - **Context** carries the IDs shared by both events. A `with mtel.scope(...)` block inherits the active IDs on entry and restores the previous values on exit.
 
@@ -42,7 +42,7 @@ import monotelemetry as mtel
 
 
 async def index():
-    mtel.event("file.indexed", page_count=3)
+    mtel.event("file.indexed", pages=3)
 
 
 async def main():
