@@ -602,14 +602,14 @@ def test_logging_and_direct_events_share_the_same_projection():
         provider.shutdown()
     records.sort(key=lambda r: r.time_unix_nano)
     assert [record.event_name for record in records] == [
-        "span",
         "comment.saved",
         "log",
         "log",
+        "span",
     ]
     identity = span.get_span_context()
     for index, record in enumerate(records):
-        if index in (0, 3):
+        if index in (2, 3):
             assert not record.trace_id and not record.span_id
         else:
             assert record.trace_id.hex() == f"{identity.trace_id:032x}"
@@ -725,7 +725,7 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         "comment.persisted",
         "span",
     ]
-    assert [r.time_unix_nano - start for r in records] == [5, 7, 0]
+    assert [r.time_unix_nano - start for r in records] == [9, 7, 10]
     for index, record in enumerate(records):
         identity = (parent if index == 2 else child).get_span_context()
         attrs = {item.key: item.value for item in record.attributes}

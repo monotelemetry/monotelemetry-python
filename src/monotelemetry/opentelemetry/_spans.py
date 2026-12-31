@@ -87,7 +87,7 @@ class SpanEventProcessor(SpanProcessor):
         self._contexts[identity.trace_id, identity.span_id] = (emitter, context())
 
     def on_end(self, span):
-        """Emit a completed span at its start time and each span event at its own time.
+        """Emit a completed span at its end time and each span event at its own time.
 
         >>> import monotelemetry as mtel
         >>> from opentelemetry.sdk.trace import TracerProvider
@@ -109,11 +109,11 @@ class SpanEventProcessor(SpanProcessor):
         if captured is None:
             return
         emitter, fields = captured
-        start = span.start_time
+        start, end = span.start_time, span.end_time
         with _activate(fields):
             body = _body(span, identity)
-            if start is not None and span.end_time is not None and span.end_time >= start:
-                body["duration_s"] = (span.end_time - start) / 1_000_000_000
+            if start is not None and end is not None and end >= start:
+                body["duration_s"] = (end - start) / 1_000_000_000
             body["status"] = span.status.status_code.name.lower()
             if span.status.description:
                 body["status_message"] = span.status.description
@@ -137,7 +137,7 @@ class SpanEventProcessor(SpanProcessor):
                         entry["dropped_attributes_count"] = count
                     links.append(entry)
                 body["links"] = links
-            _capture(emitter, "span", body, _source(span, span.attributes), start, span=identity)
+            _capture(emitter, "span", body, _source(span, span.attributes), end, span=identity)
             for item in span.events:
                 attrs = dict(item.attributes or {})
                 source = _source(span, attrs, event=item)
