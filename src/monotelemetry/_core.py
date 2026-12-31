@@ -207,18 +207,17 @@ class _Wrapper:
         """Wrap a destination while keeping its lifecycle under the emitter.
 
         >>> import monotelemetry as mtel
-        >>> events = []
-        >>> sink = mtel.TraceIdSink(events.append)
+        >>> def capture(wrapper):
+        ...     events = []
+        ...     return wrapper(events.append)
         """
         self._sink = sink
 
     def enabled(self, name: str) -> bool:
         """Check whether the wrapped destination accepts the name.
 
-        >>> import monotelemetry as mtel
-        >>> events = []
-        >>> mtel.TraceIdSink(events.append).enabled("file.indexed")
-        True
+        >>> def accepts_uploads(sink):
+        ...     return sink.enabled("file.uploaded")
         """
         return _enabled(self._sink, name)
 
@@ -233,13 +232,8 @@ class _Wrapper:
         """Apply the wrapper to a record before forwarding it.
 
         >>> import monotelemetry as mtel
-        >>> events = []
-        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
-        ...                     body={}, source={}, context={})
-        >>> sink = mtel.TraceIdSink(events.append)
-        >>> sink(record)
-        >>> events[0]["name"]
-        'file.uploaded'
+        >>> def forward(sink, record: mtel.Event):
+        ...     sink(record)
         """
         target = self._select(event["name"])
         if target is not None:
@@ -323,7 +317,7 @@ class FilterSink(_Wrapper):
         _by_name: Callable[[str], bool] | None = None,
         _by_event: Callable[[Event], bool] | None = None,
     ):
-        """Use the public factories to choose when the predicate runs.
+        """@private
 
         >>> import monotelemetry as mtel
         >>> events = []
@@ -413,6 +407,8 @@ class Emitter(AbstractContextManager["Emitter"]):
 
     def event(self, name: str, /, **body: Any) -> None:
         """Record with this emitter and the active context, regardless of the default emitter.
+
+        Each exception passed as a field becomes a dictionary with exc_type, exc_message and exc_text.
 
         >>> import monotelemetry as mtel
         >>> events = []
@@ -558,7 +554,7 @@ def scope(**fields: str) -> _Scope: ...
 def scope(name: str, /, *names: str, **fields: str) -> Callable[[_F], _F]: ...
 
 
-def scope(*names: str, **fields: str) -> _Scope | Callable[[_F], _F]:
+def scope(*names: str, **fields: str) -> AbstractContextManager[None] | Callable[[_F], _F]:
     """Bind string fields for a block or a function and restore the caller's context on exit.
 
     Keyword arguments supply literal values. A decorator can also name parameters
@@ -645,6 +641,8 @@ def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
 
 def event(name: str, /, **body: Any) -> None:
     """Record with the local or default emitter. Without either, the call has no effect.
+
+    Each exception passed as a field becomes a dictionary with exc_type, exc_message and exc_text.
 
     >>> import monotelemetry as mtel
     >>> events = []

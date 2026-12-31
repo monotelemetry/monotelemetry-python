@@ -6,7 +6,7 @@ from functools import partial, wraps
 
 import grpc
 
-from ._propagation import _bind, _incoming, inject_headers
+from ._propagation import _bind, _header_updates, _incoming
 
 
 class _CallContext:
@@ -125,7 +125,7 @@ class _Details(grpc.ClientCallDetails):
 class _Client:
     def _call(self, continuation, details, request):
         metadata = details.metadata or ()
-        added = inject_headers(metadata)
+        added = _header_updates(metadata)
         if added:
             items = [(k, v) for k, v in metadata if k.lower() not in added]
             items.extend(added.items())

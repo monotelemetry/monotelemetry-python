@@ -114,7 +114,7 @@ def httpx_hooks(
                     request.headers.pop(key, None)
                 else:
                     request.headers[key] = before
-        added = _propagation.inject_headers(request.headers.multi_items())
+        added = _propagation._header_updates(request.headers.multi_items())
         request.extensions["monotelemetry.injected"] = {
             key: (request.headers.get(key), value) for key, value in added.items()
         }
@@ -171,7 +171,7 @@ def mount_requests(session, origin: str) -> None:
         def send(self, request, **options):
             if getattr(request, "_mtel_cross_origin", False):
                 return self.adapter.send(request, **options)
-            added = _propagation.inject_headers(request.headers.items())
+            added = _propagation._header_updates(request.headers.items())
             if added:
                 request = request.copy()
                 request.headers.update(added)

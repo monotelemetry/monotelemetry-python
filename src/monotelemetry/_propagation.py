@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from typing import cast
+from typing import cast, overload
 from urllib.parse import quote, unquote
 
 from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper
@@ -190,19 +190,54 @@ def receive(headers: _Headers) -> AbstractContextManager[None]:
     return _bind(*_incoming(_header_items(headers)))
 
 
-def inject_headers(headers: _Headers = ()) -> dict[str, str]:
-    """Return only header updates. Existing members win and either trace header prevents trace injection.
+@overload
+def inject_headers(headers: None = None) -> dict[str, str]: ...
+
+
+@overload
+def inject_headers(headers: Mapping[str, str | bytes]) -> dict[str, str | bytes]: ...
+
+
+@overload
+def inject_headers(headers: Iterable[tuple[str, str | bytes]]) -> list[tuple[str, str | bytes]]: ...
+
+
+def inject_headers(
+    headers: _Headers | None = None,
+) -> dict[str, str | bytes] | list[tuple[str, str | bytes]]:
+    """Copy outgoing headers and add missing fields. Either trace header prevents trace injection.
+
+    A mapping or no argument returns a dictionary. Pass pairs to preserve repeated headers
+    in a list. Header names match case-insensitively. Existing baggage members win.
 
     >>> import monotelemetry as mtel
-    >>> headers = {"baggage": "project_id=P7"}
+    >>> headers = {"Baggage": "project_id=P7", "Accept": "application/json"}
     >>> with mtel.scope(file_id="F42"):
-    ...     headers.update(mtel.inject_headers(headers))
-    >>> headers["baggage"]
-    'project_id=P7,file_id=F42'
+    ...     outgoing = mtel.inject_headers(headers)
+    >>> outgoing["Baggage"], outgoing["Accept"]
+    ('project_id=P7,file_id=F42', 'application/json')
     """
+    if headers is None:
+        return _header_updates(())
+    items = list(_header_items(headers))
+    updates = _header_updates(items)
+    replaced = set()
+    result: list[tuple[str, str | bytes]] = []
+    for key, value in items:
+        name = key.lower()
+        if name not in updates:
+            result.append((key, value))
+        elif name not in replaced:
+            result.append((key, updates[name]))
+            replaced.add(name)
+    result.extend((key, value) for key, value in updates.items() if key not in replaced)
+    return dict(result) if isinstance(headers, Mapping) else result
+
+
+def _header_updates(headers: Iterable[tuple[str, str | bytes]]) -> dict[str, str]:
     baggage: list[str] | None = []
     has_trace = False
-    for key, value in _header_items(headers):
+    for key, value in headers:
         key = key.lower()
         if key in ("traceparent", "tracestate"):
             has_trace = True
