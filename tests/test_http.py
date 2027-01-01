@@ -717,7 +717,7 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
                     timestamp=start + 7,
                 )
                 child.set_status(Status(StatusCode.ERROR, "busy"))
-        child.end(end_time=start + 9)
+            child.end(end_time=start + 9)
         parent.end(end_time=start + 10)
         provider.shutdown()
     assert [r.event_name for r in records] == [
@@ -730,8 +730,11 @@ def test_otel_recording_spans_and_explicit_events_to_otlp():
         identity = (parent if index == 2 else child).get_span_context()
         attrs = {item.key: item.value for item in record.attributes}
         context = group_fields(attrs, "context")
-        assert context["post_id"].string_value == "P42"
-        assert set(context) == {"post_id"}
+        if index == 2:
+            assert context == {}
+        else:
+            assert set(context) == {"post_id"}
+            assert context["post_id"].string_value == "P42"
         assert record.trace_id.hex() == f"{identity.trace_id:032x}"
         assert record.span_id.hex() == f"{identity.span_id:016x}"
         assert group_fields(attrs, "source") == {}

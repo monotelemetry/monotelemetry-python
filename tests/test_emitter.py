@@ -141,29 +141,63 @@ SpanEventProcessor()
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-def test_adapters_keep_emitter_when_span_ends_outside_scope():
+def test_span_uses_emitter_and_context_at_end():
     events, other = [], []
     provider = TracerProvider()
     provider.add_span_processor(SpanEventProcessor())
     try:
-        with mtel.Emitter("worker", sink=events.append).scope(file_id="F42"):
+        with mtel.Emitter("worker", sink=events.append).scope(file_id="F42", phase="start"):
             span = provider.get_tracer("worker").start_span("index")
+            span.add_event("indexed")
             mtel.LoggingHandler().emit(logging.makeLogRecord({"msg": "hello"}))
-        with mtel.Emitter("other", sink=other.append).scope(file_id="F43"):
+        with mtel.Emitter("other", sink=other.append).scope(file_id="F43", user_id="U7"):
             assert [event["name"] for event in events] == ["log"]
             provider.force_flush()
             assert [event["name"] for event in events] == ["log"]
             span.set_attribute("count", 2)
-            span.add_event("indexed")
             span.end()
+            assert mtel.context() == {"file_id": "F43", "user_id": "U7"}
     finally:
         provider.shutdown()
-    assert not other
-    assert [e["name"] for e in events] == ["log", "span", "indexed"]
-    assert all(e["context"]["file_id"] == "F42" for e in events)
-    assert events[1]["body"]["attributes"]["count"] == 2
+    assert [e["name"] for e in events] == ["log"]
+    assert [e["name"] for e in other] == ["span", "indexed"]
+    assert events[0]["context"] == {"file_id": "F42", "phase": "start"}
+    identity = span.get_span_context()
+    for event in other:
+        assert event["source"]["service"] == "other"
+        assert event["context"] == {
+            "file_id": "F43",
+            "user_id": "U7",
+            "trace_id": f"{identity.trace_id:032x}",
+            "span_id": f"{identity.span_id:016x}",
+        }
+    assert other[0]["body"]["attributes"]["count"] == 2
     expected = int(span.get_span_context().trace_flags)
-    assert events[1]["body"]["trace_flags"] == expected
+    assert other[0]["body"]["trace_flags"] == expected
+
+
+def test_span_resolves_default_at_end_and_ignores_sink_spans(init_emitter):
+    events = []
+    provider = TracerProvider()
+    provider.add_span_processor(SpanEventProcessor())
+    tracer = provider.get_tracer("jobs")
+
+    def capture(event):
+        events.append((event["source"]["service"], event["body"]["span_name"]))
+        tracer.start_span("write").end()
+
+    try:
+        first = tracer.start_span("first")
+        with mtel.Emitter("worker", sink=capture).scope():
+            unbound = tracer.start_span("unbound")
+            fallback = tracer.start_span("fallback")
+        unbound.end()
+        init_emitter("default", sink=capture)
+        first.end()
+        fallback.end()
+    finally:
+        provider.shutdown()
+    assert events == [("default", "first"), ("default", "fallback")]
 
 
 @pytest.mark.parametrize("value", [42, True, None, [], {"id": 7}])
