@@ -176,6 +176,36 @@ def test_span_uses_emitter_and_context_at_end():
     assert other[0]["body"]["trace_flags"] == expected
 
 
+def test_capture_route_keeps_current_ids_and_separates_same_named_events(monkeypatch):
+    direct, captured = [], []
+    provider = TracerProvider()
+    logger = logging.getLogger("worker")
+    monkeypatch.setattr(logger, "propagate", False)
+    with mtel.Emitter("capture", sink=captured.append) as output:
+        handler = mtel.LoggingHandler(logging.INFO, emitter=output)
+        monkeypatch.setattr(logger, "handlers", [handler])
+        provider.add_span_processor(SpanEventProcessor(emitter=output))
+        try:
+            with mtel.Emitter("app", sink=direct.append) as app, app.scope(file_id="F42"):
+                logger.warning("done", extra={"event_name": "file.indexed"})
+                with provider.get_tracer("worker").start_as_current_span("index") as span:
+                    span.add_event("file.indexed")
+                mtel.event("file.indexed")
+        finally:
+            handler.close()
+            provider.shutdown()
+        output.event("still.open")
+    assert [event["name"] for event in direct] == ["file.indexed"]
+    assert [event["name"] for event in captured] == [
+        "file.indexed",
+        "span",
+        "file.indexed",
+        "still.open",
+    ]
+    assert all(event["context"]["file_id"] == "F42" for event in captured[:3])
+    assert all(event["source"]["service"] == "capture" for event in captured)
+
+
 def test_span_resolves_default_at_end_and_ignores_sink_spans(init_emitter):
     events = []
     provider = TracerProvider()

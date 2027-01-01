@@ -2,13 +2,25 @@
 
 import logging
 
-from ._core import _current_emitter, _delivering, _emit, _exception, _warn
+from ._core import Emitter, _current_emitter, _delivering, _emit, _exception, _warn
 
 _STANDARD = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
 
 class LoggingHandler(logging.Handler):
     """Attach to a Python logger to capture records as events. An event_name extra overrides "log"."""
+
+    def __init__(self, level: int | str = logging.NOTSET, *, emitter: Emitter | None = None):
+        """Route logs to a fixed emitter or follow the active emitter at capture time.
+
+        >>> import monotelemetry as mtel
+        >>> logs = []
+        >>> with mtel.Emitter("uploads", sink=logs.append) as app:
+        ...     handler = mtel.LoggingHandler(emitter=app)
+        ...     handler.close()
+        """
+        super().__init__(level)
+        self._emitter = emitter
 
     def emit(self, record: logging.LogRecord) -> None:
         """Record the message, level and extra attributes when an emitter is active.
@@ -23,7 +35,7 @@ class LoggingHandler(logging.Handler):
         >>> events[0]["name"]
         'file.indexed'
         """
-        emitter = _current_emitter()
+        emitter = self._emitter if self._emitter is not None else _current_emitter()
         if emitter is None or _delivering.get():
             return
         try:

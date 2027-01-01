@@ -1,6 +1,6 @@
 from opentelemetry.sdk.trace import SpanProcessor
 
-from .._core import _current_emitter
+from .._core import Emitter, _current_emitter
 from ._context import _capture, _suppressed
 
 
@@ -49,10 +49,10 @@ def _body(span, identity) -> dict[str, object]:
 
 
 class SpanEventProcessor(SpanProcessor):
-    """Capture spans and their events with the emitter and context active at span end."""
+    """Capture spans and their events with the context active at span end."""
 
-    def __init__(self):
-        """Register one processor on a tracer provider.
+    def __init__(self, *, emitter: Emitter | None = None):
+        """Use a fixed emitter or follow the active emitter at span end.
 
         >>> from opentelemetry.sdk.trace import TracerProvider
         >>> from monotelemetry.opentelemetry import SpanEventProcessor
@@ -60,6 +60,7 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.add_span_processor(SpanEventProcessor())
         >>> provider.shutdown()
         """
+        self._emitter = emitter
         self._closed = False
 
     def on_end(self, span):
@@ -80,7 +81,7 @@ class SpanEventProcessor(SpanProcessor):
         """
         if self._closed or _suppressed():
             return
-        emitter = _current_emitter()
+        emitter = self._emitter if self._emitter is not None else _current_emitter()
         if emitter is None:
             return
         identity = span.get_span_context()
