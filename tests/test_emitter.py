@@ -12,7 +12,8 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 import monotelemetry as mtel
-from monotelemetry.opentelemetry import SpanEventProcessor
+from monotelemetry.opentelemetry import SpanContextSink, SpanEventProcessor
+from monotelemetry.tracecontext import TraceIdSink
 
 
 def test_local_emitter_precedence_and_restoration(init_emitter):
@@ -21,7 +22,7 @@ def test_local_emitter_precedence_and_restoration(init_emitter):
     other = mtel.Emitter("audit", sink=audit.append)
     with mtel.scope(file_id="F42"):
         with worker.scope():
-            assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
+            assert mtel.inject_headers() == {"baggage": "file_id=F42"}
             mtel.event("start", emitter="sensor")
             init_emitter("default", sink=global_events.append)
             other.event("explicit")
@@ -104,6 +105,7 @@ from comments import post
 post("before")
 sys.path.insert(0, sys.argv[3])
 import monotelemetry as mtel
+from monotelemetry.tracecontext import TraceIdSink
 
 events = []
 mtel.init("api", sink=events.append)
@@ -141,29 +143,93 @@ SpanEventProcessor()
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-def test_adapters_keep_emitter_when_span_ends_outside_scope():
+def test_span_uses_emitter_and_context_at_end():
     events, other = [], []
     provider = TracerProvider()
     provider.add_span_processor(SpanEventProcessor())
     try:
-        with mtel.Emitter("worker", sink=events.append).scope(file_id="F42"):
+        with mtel.Emitter("worker", sink=events.append).scope(file_id="F42", phase="start"):
             span = provider.get_tracer("worker").start_span("index")
+            span.add_event("indexed")
             mtel.LoggingHandler().emit(logging.makeLogRecord({"msg": "hello"}))
-        with mtel.Emitter("other", sink=other.append).scope(file_id="F43"):
+        with mtel.Emitter("other", sink=other.append).scope(file_id="F43", user_id="U7"):
             assert [event["name"] for event in events] == ["log"]
             provider.force_flush()
             assert [event["name"] for event in events] == ["log"]
             span.set_attribute("count", 2)
-            span.add_event("indexed")
             span.end()
+            assert mtel.context() == {"file_id": "F43", "user_id": "U7"}
     finally:
         provider.shutdown()
-    assert not other
-    assert [e["name"] for e in events] == ["log", "span", "indexed"]
-    assert all(e["context"]["file_id"] == "F42" for e in events)
-    assert events[1]["body"]["attributes"]["count"] == 2
+    assert [e["name"] for e in events] == ["log"]
+    assert [e["name"] for e in other] == ["span", "indexed"]
+    assert events[0]["context"] == {"file_id": "F42", "phase": "start"}
+    identity = span.get_span_context()
+    for event in other:
+        assert event["source"]["service"] == "other"
+        assert event["context"] == {
+            "file_id": "F43",
+            "user_id": "U7",
+            "trace_id": f"{identity.trace_id:032x}",
+            "span_id": f"{identity.span_id:016x}",
+        }
+    assert other[0]["body"]["attributes"]["count"] == 2
     expected = int(span.get_span_context().trace_flags)
-    assert events[1]["body"]["trace_flags"] == expected
+    assert other[0]["body"]["trace_flags"] == expected
+
+
+def test_capture_route_keeps_current_ids_and_separates_same_named_events(monkeypatch):
+    direct, captured = [], []
+    provider = TracerProvider()
+    logger = logging.getLogger("worker")
+    monkeypatch.setattr(logger, "propagate", False)
+    with mtel.Emitter("capture", sink=captured.append) as output:
+        handler = mtel.LoggingHandler(logging.INFO, emitter=output)
+        monkeypatch.setattr(logger, "handlers", [handler])
+        provider.add_span_processor(SpanEventProcessor(emitter=output))
+        try:
+            with mtel.Emitter("app", sink=direct.append) as app, app.scope(file_id="F42"):
+                logger.warning("done", extra={"event_name": "file.indexed"})
+                with provider.get_tracer("worker").start_as_current_span("index") as span:
+                    span.add_event("file.indexed")
+                mtel.event("file.indexed")
+        finally:
+            handler.close()
+            provider.shutdown()
+        output.event("still.open")
+    assert [event["name"] for event in direct] == ["file.indexed"]
+    assert [event["name"] for event in captured] == [
+        "file.indexed",
+        "span",
+        "file.indexed",
+        "still.open",
+    ]
+    assert all(event["context"]["file_id"] == "F42" for event in captured[:3])
+    assert all(event["source"]["service"] == "capture" for event in captured)
+
+
+def test_span_resolves_default_at_end_and_ignores_sink_spans(init_emitter):
+    events = []
+    provider = TracerProvider()
+    provider.add_span_processor(SpanEventProcessor())
+    tracer = provider.get_tracer("jobs")
+
+    def capture(event):
+        events.append((event["source"]["service"], event["body"]["span_name"]))
+        tracer.start_span("write").end()
+
+    try:
+        first = tracer.start_span("first")
+        with mtel.Emitter("worker", sink=capture).scope():
+            unbound = tracer.start_span("unbound")
+            fallback = tracer.start_span("fallback")
+        unbound.end()
+        init_emitter("default", sink=capture)
+        first.end()
+        fallback.end()
+    finally:
+        provider.shutdown()
+    assert events == [("default", "first"), ("default", "fallback")]
 
 
 @pytest.mark.parametrize("value", [42, True, None, [], {"id": 7}])
@@ -213,7 +279,7 @@ def test_fanout_checks_names_before_building_and_filters_each_branch():
     plain, enriched, accepted = [], [], []
     sink = mtel.MultiSink(
         mtel.FilterSink.by_name(plain.append, lambda name: name == "sent"),
-        mtel.TraceIdSink(
+        TraceIdSink(
             mtel.FilterSink.by_name(
                 mtel.FilterSink.by_event(enriched.append, lambda event: event["body"]["ok"]),
                 lambda name: name == "sent",
@@ -222,9 +288,7 @@ def test_fanout_checks_names_before_building_and_filters_each_branch():
         mtel.FilterSink.by_name(accepted.append, lambda name: name == "posted"),
     )
     emitter = mtel.Emitter("app", sink=sink)
-    with mtel.Propagation().receive(
-        [("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]
-    ):
+    with mtel.receive([("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")]):
         emitter.event("skipped", error=Failure("skipped"))
         assert not formatted
         emitter.event("posted", error=Failure("posted"))
@@ -422,15 +486,16 @@ def test_terminal_lines_from_concurrent_publishers(capsys):
         assert ' service="comments"' in row
 
 
-def test_native_events_follow_unsampled_spans_without_changing_baggage():
+def test_only_wrapped_sinks_follow_unsampled_spans_without_changing_baggage():
     events = []
+    plain = []
     provider = TracerProvider(sampler=ALWAYS_OFF)
     processor = SpanEventProcessor()
     provider.add_span_processor(processor)
     tracer = provider.get_tracer("storage")
     try:
         with (
-            mtel.Emitter(sink=events.append) as app,
+            mtel.Emitter(sink=mtel.MultiSink(SpanContextSink(events.append), plain.append)) as app,
             app.scope(file_id="F42"),
             tracer.start_as_current_span("read") as parent,
         ):
@@ -439,7 +504,7 @@ def test_native_events_follow_unsampled_spans_without_changing_baggage():
                 mtel.event("cache.miss")
                 with mtel.scope(trace_id="explicit"):
                     app.event("explicit")
-                assert mtel.Propagation().inject_headers() == {"baggage": "file_id=F42"}
+                assert mtel.inject_headers() == {"baggage": "file_id=F42"}
             second = SpanEventProcessor()
             processor.shutdown()
             processor.shutdown()
@@ -459,5 +524,48 @@ def test_native_events_follow_unsampled_spans_without_changing_baggage():
         {**ids, "span_id": f"{inner.span_id:016x}"},
         {**fields, "trace_id": "explicit"},
         ids,
+        ids,
+    ]
+    assert [event["context"] for event in plain] == [
+        fields,
+        fields,
+        {**fields, "trace_id": "explicit"},
+        fields,
         fields,
     ]
+
+
+def test_map_selects_by_transformed_name_and_drains_the_wrapped_sink():
+    calls = []
+
+    class Output:
+        def __call__(self, event):
+            calls.append(event["name"])
+
+        def flush(self):
+            calls.append("flush")
+
+        def close(self):
+            calls.append("close")
+
+    output = mtel.FilterSink.by_name(Output(), lambda name: name == "public")
+    sink = mtel.MapSink(output, lambda event: {**event, "name": event["body"]["alias"]})
+    with mtel.Emitter(sink=sink) as app:
+        app.event("internal", alias="public")
+        app.event("public", alias="internal")
+        app.flush()
+    assert calls == ["public", "flush", "close"]
+
+
+def test_custom_sink_errors_do_not_imply_database_failures(capfd):
+    class CatalogException(Exception):
+        pass
+
+    def unavailable(event):
+        raise CatalogException("branch does not exist")
+
+    with mtel.Emitter(sink=unavailable) as app:
+        app.event("file.saved")
+    message = capfd.readouterr().err
+    assert "unavailable delivery failed (CatalogException)" in message
+    assert "does not exist" not in message

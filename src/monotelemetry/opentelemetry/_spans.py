@@ -1,33 +1,27 @@
-from weakref import WeakSet
-
 from opentelemetry.sdk.trace import SpanProcessor
 
-from .. import _core
-from .._core import Event, _activate, _current_emitter, context
-from ._context import _capture, _CapturedSource, _enrich, _suppressed
-
-_processors: WeakSet["SpanEventProcessor"] = WeakSet()
+from .._core import Emitter, _current_emitter
+from ._context import _capture, _suppressed
 
 
-def _correlate(event: Event) -> Event:
-    return _enrich(event) if _processors else event
-
-
-def _source(span, attributes, *, event=False):
+def _source(span, attributes, *, event=None):
     scope = span.instrumentation_scope
-    source = _CapturedSource()
-    source.span_event = event
-    source.dropped_attributes = getattr(span, "dropped_attributes", 0)
+    source = {}
+    if event is not None and (count := getattr(event, "dropped_attributes", 0)):
+        source["dropped_attributes_count"] = count
     if scope:
         source["component"] = scope.name
-        source.scope = (
-            scope.name,
-            scope.version or "",
-            scope.schema_url or "",
-            dict(getattr(scope, "attributes", None) or {}),
-        )
+        if scope.version:
+            source["scope_version"] = scope.version
+        if scope.schema_url:
+            source["scope_schema_url"] = scope.schema_url
+        if getattr(scope, "attributes", None):
+            source["scope_attributes"] = dict(scope.attributes)
     if span.resource:
-        source.resource = span.resource.schema_url or "", dict(span.resource.attributes)
+        if span.resource.schema_url:
+            source["resource_schema_url"] = span.resource.schema_url
+        if span.resource.attributes:
+            source["resource"] = dict(span.resource.attributes)
     if attributes:
         path = attributes.get("code.file.path") or attributes.get("code.filepath")
         line = attributes.get("code.line.number") or attributes.get("code.lineno")
@@ -53,10 +47,10 @@ def _body(span, identity) -> dict[str, object]:
 
 
 class SpanEventProcessor(SpanProcessor):
-    """Capture completed OpenTelemetry spans and their events using the emitter active at span start."""
+    """Capture spans and their events with the context active at span end."""
 
-    def __init__(self):
-        """Register one processor on a tracer provider.
+    def __init__(self, *, emitter: Emitter | None = None):
+        """Use a fixed emitter or follow the active emitter at span end.
 
         >>> from opentelemetry.sdk.trace import TracerProvider
         >>> from monotelemetry.opentelemetry import SpanEventProcessor
@@ -64,35 +58,11 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.add_span_processor(SpanEventProcessor())
         >>> provider.shutdown()
         """
-        self._contexts = {}
-        _processors.add(self)
-        _core._correlate = _correlate
-
-    def on_start(self, span, parent_context=None):
-        """Save the emitter and context for later delivery when a span starts.
-
-        >>> import monotelemetry as mtel
-        >>> from opentelemetry.sdk.trace import TracerProvider
-        >>> events = []
-        >>> from monotelemetry.opentelemetry import SpanEventProcessor
-        >>> provider = TracerProvider()
-        >>> provider.add_span_processor(SpanEventProcessor())
-        >>> with mtel.init("uploads", sink=events.append):
-        ...     with mtel.scope(file_id="F42"):
-        ...         span = provider.get_tracer("uploads").start_span("index")
-        ...     span.end()
-        >>> events[0]["context"]["file_id"]
-        'F42'
-        >>> provider.shutdown()
-        """
-        emitter = _current_emitter()
-        if emitter is None or _suppressed() or self not in _processors:
-            return
-        identity = span.get_span_context()
-        self._contexts[identity.trace_id, identity.span_id] = (emitter, context())
+        self._emitter = emitter
+        self._closed = False
 
     def on_end(self, span):
-        """Emit a completed span at its start time and each span event at its own time.
+        """Emit a completed span at its end time and each span event at its own time.
 
         >>> import monotelemetry as mtel
         >>> from opentelemetry.sdk.trace import TracerProvider
@@ -107,50 +77,49 @@ class SpanEventProcessor(SpanProcessor):
         ['span', 'file.indexed']
         >>> provider.shutdown()
         """
+        if self._closed or _suppressed():
+            return
+        emitter = self._emitter if self._emitter is not None else _current_emitter()
+        if emitter is None:
+            return
         identity = span.get_span_context()
         if identity is None:
             return
-        captured = self._contexts.pop((identity.trace_id, identity.span_id), None)
-        if captured is None:
-            return
-        emitter, fields = captured
-        start = span.start_time
-        with _activate(fields):
-            body = _body(span, identity)
-            if start is not None and span.end_time is not None and span.end_time >= start:
-                body["duration_s"] = (span.end_time - start) / 1_000_000_000
-            body["status"] = span.status.status_code.name.lower()
-            if span.status.description:
-                body["status_message"] = span.status.description
-            for key in ("dropped_attributes", "dropped_events", "dropped_links"):
-                if count := getattr(span, key, 0):
-                    body[f"{key}_count"] = count
-            if span.links:
-                links = []
-                for link in span.links:
-                    entry = {
-                        "trace_id": f"{link.context.trace_id:032x}",
-                        "span_id": f"{link.context.span_id:016x}",
-                        "trace_flags": int(link.context.trace_flags),
-                        "attributes": dict(link.attributes or {}),
-                    }
-                    if link.context.is_remote:
-                        entry["is_remote"] = True
-                    if link.context.trace_state:
-                        entry["trace_state"] = link.context.trace_state.to_header()
-                    if count := getattr(link, "dropped_attributes", 0):
-                        entry["dropped_attributes_count"] = count
-                    links.append(entry)
-                body["links"] = links
-            _capture(emitter, "span", body, _source(span, span.attributes), start, span=identity)
-            for item in span.events:
-                attrs = dict(item.attributes or {})
-                source = _source(span, attrs, event=True)
-                source.dropped_attributes = getattr(item, "dropped_attributes", 0)
-                _capture(emitter, item.name, attrs, source, item.timestamp, span=identity)
+        start, end = span.start_time, span.end_time
+        body = _body(span, identity)
+        if start is not None and end is not None and end >= start:
+            body["duration_s"] = (end - start) / 1_000_000_000
+        body["status"] = span.status.status_code.name.lower()
+        if span.status.description:
+            body["status_message"] = span.status.description
+        for key in ("dropped_attributes", "dropped_events", "dropped_links"):
+            if count := getattr(span, key, 0):
+                body[f"{key}_count"] = count
+        if span.links:
+            links = []
+            for link in span.links:
+                entry = {
+                    "trace_id": f"{link.context.trace_id:032x}",
+                    "span_id": f"{link.context.span_id:016x}",
+                    "trace_flags": int(link.context.trace_flags),
+                    "attributes": dict(link.attributes or {}),
+                }
+                if link.context.is_remote:
+                    entry["is_remote"] = True
+                if link.context.trace_state:
+                    entry["trace_state"] = link.context.trace_state.to_header()
+                if count := getattr(link, "dropped_attributes", 0):
+                    entry["dropped_attributes_count"] = count
+                links.append(entry)
+            body["links"] = links
+        _capture(emitter, "span", body, _source(span, span.attributes), end, span=identity)
+        for item in span.events:
+            attrs = dict(item.attributes or {})
+            source = _source(span, attrs, event=item)
+            _capture(emitter, item.name, attrs, source, item.timestamp, span=identity)
 
     def shutdown(self):
-        """Discard state for unfinished spans when the provider shuts down.
+        """Stop capturing spans when the provider shuts down.
 
         >>> from opentelemetry.sdk.trace import TracerProvider
         >>> from monotelemetry.opentelemetry import SpanEventProcessor
@@ -158,5 +127,4 @@ class SpanEventProcessor(SpanProcessor):
         >>> provider.add_span_processor(SpanEventProcessor())
         >>> provider.shutdown()
         """
-        _processors.discard(self)
-        self._contexts.clear()
+        self._closed = True

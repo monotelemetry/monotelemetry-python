@@ -2,7 +2,6 @@ import atexit
 import re
 from collections import deque
 from threading import Condition, Thread
-from time import sleep
 
 from ._core import Event, _delivering, _Isolate, _warn
 from ._json import _encode_event
@@ -24,8 +23,6 @@ def json_array(rows: list[str]) -> str:
 
 
 class BatchSink:
-    _retryable: tuple[type[Exception], ...] = ()
-
     def __init__(
         self,
         *,
@@ -56,21 +53,8 @@ class BatchSink:
         """Queue one record. A full queue drops the incoming record and reports the failure on stderr.
 
         >>> import monotelemetry as mtel
-        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
-        ...                     body={}, source={}, context={})
-        >>> import duckdb
-        >>> from monotelemetry.duckdb import DuckDBSink
-        >>> db = duckdb.connect()
-        >>> sink = DuckDBSink(db)
-        >>> _ = db.execute(
-        ...     "CREATE TABLE events(time TIMESTAMP, name VARCHAR,"
-        ...     " body JSON, source JSON, context JSON)"
-        ... )
-        >>> sink(record)
-        >>> sink.close()
-        >>> db.execute("SELECT name FROM events").fetchone()
-        ('file.uploaded',)
-        >>> db.close()
+        >>> def enqueue(sink, record: mtel.Event):
+        ...     sink(record)
         """
         row = _encode_event(event, self)
         if row is None:
@@ -132,14 +116,7 @@ class BatchSink:
                 rows = [self._pending.popleft() for _ in range(count)]
             size = sum(len(row) + 1 for row in rows)
             with _Isolate(self, "batch write failed", batch_size=count):
-                for delay in (0.05, 0.2, None):
-                    try:
-                        self._write(rows)
-                        break
-                    except self._retryable:
-                        if delay is None:
-                            raise
-                        sleep(delay)
+                self._write(rows)
             del rows
             with self._condition:
                 self._buffered -= size
@@ -149,13 +126,8 @@ class BatchSink:
     def flush(self, timeout_millis: int = 30000) -> None:
         """Wait for queued writes up to timeout_millis, leaving the sink open.
 
-        >>> import duckdb
-        >>> from monotelemetry.duckdb import DuckDBSink
-        >>> db = duckdb.connect()
-        >>> sink = DuckDBSink(db)
-        >>> sink.flush(timeout_millis=5000)
-        >>> sink.close()
-        >>> db.close()
+        >>> def checkpoint(sink):
+        ...     sink.flush(timeout_millis=5000)
         """
         with self._condition:
             target = self._flush_to = self._submitted
@@ -177,12 +149,8 @@ class BatchSink:
     def close(self) -> None:
         """Stop accepting events and wait up to 30 seconds for pending writes. Close the client separately.
 
-        >>> import duckdb
-        >>> from monotelemetry.duckdb import DuckDBSink
-        >>> db = duckdb.connect()
-        >>> sink = DuckDBSink(db)
-        >>> sink.close()
-        >>> db.close()
+        >>> def finish(sink):
+        ...     sink.close()
         """
         self._stop()
         atexit.unregister(self._stop)

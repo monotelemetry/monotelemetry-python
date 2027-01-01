@@ -14,10 +14,6 @@ from typing import Any, NamedTuple, TypedDict, TypeVar, cast, overload
 from weakref import WeakSet
 
 
-class _Source(dict[str, Any]):
-    observed_ns: int
-
-
 class Event(TypedDict):
     """One occurrence with a UTC timestamp, name, per-event body, source and shared string fields.
 
@@ -36,24 +32,6 @@ class Event(TypedDict):
     context: dict[str, str]
 
 
-def add_context(event: Event, key: str, value: str) -> Event:
-    """Fill a missing, non-empty context key. Existing values win.
-
-    >>> import monotelemetry as mtel
-    >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
-    ...                     body={}, source={}, context={})
-    >>> tagged = mtel.add_context(record, "file_id", "F42")
-    >>> tagged["context"], record["context"]
-    ({'file_id': 'F42'}, {})
-    """
-    fields = event["context"]
-    if key == "" or key in fields:
-        return event
-    if not isinstance(key, str) or not isinstance(value, str):
-        raise TypeError("Context keys and values must be strings")
-    return {**event, "context": {**fields, key: value}}
-
-
 class _Bindings(NamedTuple):
     values: dict[str, str]
     metadata: dict[str, str]
@@ -65,7 +43,6 @@ _init_lock = threading.RLock()
 
 
 Sink = Callable[[Event], None]
-_correlate: Callable[[Event], Event] | None = None
 
 
 def _enabled(sink: Sink, name: str) -> bool:
@@ -117,15 +94,8 @@ class _Isolate:
             reason = type(exc).__name__
             try:
                 status = getattr(exc, "http_status", None)
-                sqlstate = getattr(exc, "sqlstate", None)
-                if self.batch_size and sqlstate in ("40001", "40P01"):
-                    reason += f" after retries, SQLSTATE {sqlstate}"
-                elif isinstance(status, int) and 400 <= status < 600:
+                if isinstance(status, int) and 400 <= status < 600:
                     reason = f"HTTP {status}"
-                elif reason in ("UndefinedTable", "CatalogException") and "does not exist" in str(
-                    exc
-                ):
-                    reason = "table does not exist"
                 elif isinstance(exc, TimeoutError):
                     reason = "write timed out"
                 elif isinstance(exc, ConnectionRefusedError):
@@ -237,18 +207,17 @@ class _Wrapper:
         """Wrap a destination while keeping its lifecycle under the emitter.
 
         >>> import monotelemetry as mtel
-        >>> events = []
-        >>> sink = mtel.TraceIdSink(events.append)
+        >>> def capture(wrapper):
+        ...     events = []
+        ...     return wrapper(events.append)
         """
         self._sink = sink
 
     def enabled(self, name: str) -> bool:
         """Check whether the wrapped destination accepts the name.
 
-        >>> import monotelemetry as mtel
-        >>> events = []
-        >>> mtel.TraceIdSink(events.append).enabled("file.indexed")
-        True
+        >>> def accepts_uploads(sink):
+        ...     return sink.enabled("file.uploaded")
         """
         return _enabled(self._sink, name)
 
@@ -263,17 +232,48 @@ class _Wrapper:
         """Apply the wrapper to a record before forwarding it.
 
         >>> import monotelemetry as mtel
-        >>> events = []
-        >>> record = mtel.Event(time="2026-01-01T00:00:00Z", name="file.uploaded",
-        ...                     body={}, source={}, context={})
-        >>> sink = mtel.TraceIdSink(events.append)
-        >>> sink(record)
-        >>> events[0]["name"]
-        'file.uploaded'
+        >>> def forward(sink, record: mtel.Event):
+        ...     sink(record)
         """
         target = self._select(event["name"])
         if target is not None:
             target(event)
+
+
+class MapSink(_Wrapper):
+    """Transform a record before the wrapped sink selects it by name."""
+
+    def __init__(self, sink: Sink, transform: Callable[[Event], Event]):
+        """Apply transform once before forwarding each event.
+
+        >>> import monotelemetry as mtel
+        >>> events = []
+        >>> sink = mtel.MapSink(events.append, lambda e: {**e, "name": "public"})
+        >>> with mtel.Emitter(sink=sink) as app:
+        ...     app.event("internal")
+        >>> events[0]["name"]
+        'public'
+        """
+        super().__init__(sink)
+        self._transform = transform
+
+    def enabled(self, name: str) -> bool:
+        """Defer name filtering until after the transformation.
+
+        >>> import monotelemetry as mtel
+        >>> mtel.MapSink(print, lambda e: e).enabled("internal")
+        True
+        """
+        return True
+
+    def _select(self, name: str) -> Sink:
+        return self._map
+
+    def _map(self, event: Event) -> None:
+        mapped = self._transform(event)
+        target = _select(self._sink, mapped["name"])
+        if target is not None:
+            target(mapped)
 
 
 class FilterSink(_Wrapper):
@@ -317,7 +317,7 @@ class FilterSink(_Wrapper):
         _by_name: Callable[[str], bool] | None = None,
         _by_event: Callable[[Event], bool] | None = None,
     ):
-        """Use the public factories to choose when the predicate runs.
+        """@private
 
         >>> import monotelemetry as mtel
         >>> events = []
@@ -365,7 +365,9 @@ class Emitter(AbstractContextManager["Emitter"]):
         """Create an independent emitter. Extra keyword arguments become source fields.
 
         A custom sink should treat the event as read-only and copy any nested data
-        it needs after returning.
+        it needs after returning. Use MapSink and FilterSink to customize an existing
+        destination so the emitter can drain it. A custom sink manages its own buffers
+        in flush() and close() and leaves caller-provided clients and streams open.
 
         >>> import monotelemetry as mtel
         >>> events = []
@@ -407,6 +409,8 @@ class Emitter(AbstractContextManager["Emitter"]):
 
     def event(self, name: str, /, **body: Any) -> None:
         """Record with this emitter and the active context, regardless of the default emitter.
+
+        Each exception passed as a field becomes a dictionary with exc_type, exc_message and exc_text.
 
         >>> import monotelemetry as mtel
         >>> events = []
@@ -552,18 +556,19 @@ def scope(**fields: str) -> _Scope: ...
 def scope(name: str, /, *names: str, **fields: str) -> Callable[[_F], _F]: ...
 
 
-def scope(*names: str, **fields: str) -> _Scope | Callable[[_F], _F]:
+def scope(*names: str, **fields: str) -> AbstractContextManager[None] | Callable[[_F], _F]:
     """Bind string fields for a block or a function and restore the caller's context on exit.
 
     Keyword arguments supply literal values. A decorator can also name parameters
     to bind when the sync or async function runs. A literal wins if both supply
-    the same key. Empty keys are ignored. Unknown parameter names fail at
-    decoration time. Use a with block for generators.
+    the same key. Captured strings, integers and UUIDs become strings. Other parameter values
+    hide the inherited key. Explicit fields must be strings. Empty keys are ignored.
+    Unknown parameter names fail at decoration time. Use a with block for generators.
 
     >>> import monotelemetry as mtel
     >>> @mtel.scope("file_id", channel="api")
     ... def index(file_id, pages):
-    ...     mtel.event("file.indexed", page_count=pages)
+    ...     mtel.event("file.indexed", pages=pages)
     >>> events = []
     >>> with mtel.Emitter("indexer", sink=events.append) as app, app.scope():
     ...     with mtel.scope(project_id="P7", file_id="outer"):
@@ -589,6 +594,7 @@ def _check_fields(fields: dict[str, str]) -> None:
 
 def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
     import inspect
+    from uuid import UUID
 
     if inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func):
         raise TypeError("Use an explicit scope around generator iteration")
@@ -615,10 +621,21 @@ def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
         if sig is None:
             return _activate(fields, inherit=True)
         bound = sig.bind(*args, **kwargs).arguments
-        values = {name: bound.get(name, default) for name, default in defaults.items()}
+        current = _bindings()
+        values = current.values.copy()
+        for name, default in defaults.items():
+            value = bound.get(name, default)
+            if isinstance(value, str):
+                values[name] = value
+            elif type(value) is int or isinstance(value, UUID):
+                values[name] = str(value)
+            else:
+                values.pop(name, None)
         values.update(fields)
-        _check_fields(values)
-        return _activate(values, inherit=True)
+        metadata = {
+            k: v for k, v in current.metadata.items() if k not in fields and k not in defaults
+        }
+        return _activate(values, metadata)
 
     if inspect.iscoroutinefunction(func):
 
@@ -640,12 +657,14 @@ def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
 def event(name: str, /, **body: Any) -> None:
     """Record with the local or default emitter. Without either, the call has no effect.
 
+    Each exception passed as a field becomes a dictionary with exc_type, exc_message and exc_text.
+
     >>> import monotelemetry as mtel
     >>> events = []
     >>> with mtel.init("uploads", sink=events.append), mtel.scope(file_id="F42"):
-    ...     mtel.event("file.indexed", page_count=3)
+    ...     mtel.event("file.indexed", pages=3)
     >>> events[0]["body"], events[0]["context"]
-    ({'page_count': 3}, {'file_id': 'F42'})
+    ({'pages': 3}, {'file_id': 'F42'})
     """
     emitter = _current_emitter()
     if emitter is not None:
@@ -692,12 +711,8 @@ def _emit(
             if component == "__main__":
                 component = os.path.splitext(file)[0]
             source = {"component": component, "code_location": f"{file}:{frame.f_lineno}"}
-        origin = source if isinstance(source, _Source) else _Source(source)
-        origin.update(emitter._source)
-        origin.observed_ns = time_ns()
-        seconds, nanos = divmod(
-            origin.observed_ns if timestamp_ns is None else timestamp_ns, 1_000_000_000
-        )
+        origin = {**source, **emitter._source}
+        seconds, nanos = divmod(time_ns() if timestamp_ns is None else timestamp_ns, 1_000_000_000)
         instant = datetime.fromtimestamp(seconds, UTC)
         timestamp = f"{instant:%Y-%m-%dT%H:%M:%S}.{nanos:09d}Z"
         record = Event(
@@ -707,6 +722,4 @@ def _emit(
             source=origin,
             context=context() if fields is None else fields,
         )
-        if fields is None and _correlate is not None:
-            record = _correlate(record)
         target(record)

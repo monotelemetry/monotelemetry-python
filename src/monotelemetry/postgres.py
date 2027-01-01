@@ -1,11 +1,13 @@
 """Write event batches to PostgreSQL. Create the table before recording."""
 
 from contextlib import nullcontext
+from time import sleep
 
 from psycopg import Connection, sql
-from psycopg.errors import DeadlockDetected, SerializationFailure
+from psycopg.errors import DeadlockDetected, SerializationFailure, UndefinedTable
 from psycopg_pool import ConnectionPool
 
+from ._core import _warn
 from ._database import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_QUEUE_SIZE,
@@ -17,8 +19,6 @@ from ._database import (
 
 class PostgresSink(BatchSink):
     """Queue events for PostgreSQL. Close the emitter before closing the connection."""
-
-    _retryable = (DeadlockDetected, SerializationFailure)
 
     def __init__(
         self,
@@ -55,12 +55,29 @@ class PostgresSink(BatchSink):
 
     def _write(self, rows: list[str]) -> None:
         connection = self._connection
-        lease = (
-            connection.connection()
-            if isinstance(connection, ConnectionPool)
-            else nullcontext(connection)
-        )
-        with lease as db, db.transaction(), db.cursor() as cursor:
-            cursor.execute(self._insert, [json_array(rows)])
-            if cursor.rowcount != len(rows):
-                raise RuntimeError("PostgreSQL did not insert the full batch")
+        data = json_array(rows)
+        for delay in (0.05, 0.2, None):
+            try:
+                lease = (
+                    connection.connection()
+                    if isinstance(connection, ConnectionPool)
+                    else nullcontext(connection)
+                )
+                with lease as db, db.transaction(), db.cursor() as cursor:
+                    cursor.execute(self._insert, [data])
+                    if cursor.rowcount != len(rows):
+                        raise RuntimeError("PostgreSQL did not insert the full batch")
+                return
+            except UndefinedTable:
+                _warn("PostgresSink batch write failed (table does not exist)", len(rows))
+                return
+            except (DeadlockDetected, SerializationFailure) as exc:
+                if delay is None:
+                    reason = (
+                        "deadlock after retries, SQLSTATE 40P01"
+                        if isinstance(exc, DeadlockDetected)
+                        else "serialization failure after retries, SQLSTATE 40001"
+                    )
+                    _warn(f"PostgresSink batch write failed ({reason})", len(rows))
+                    return
+                sleep(delay)

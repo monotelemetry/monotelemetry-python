@@ -17,8 +17,7 @@ from monotelemetry.grpc import (
 def test_sync_grpc_scope(init_emitter):
     records = []
     init_emitter("notifications", sink=records.append)
-    policy = mtel.Propagation()
-    server = grpc.server(ThreadPoolExecutor(2), interceptors=[ServerInterceptor(policy)])
+    server = grpc.server(ThreadPoolExecutor(2), interceptors=[ServerInterceptor()])
 
     def notify(request, context):
         mtel.event("notification.sent", recipient_id=request.decode())
@@ -45,7 +44,7 @@ def test_sync_grpc_scope(init_emitter):
     server.start()
     try:
         with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
-            client = grpc.intercept_channel(channel, ClientInterceptor(policy))
+            client = grpc.intercept_channel(channel, ClientInterceptor())
             send = client.unary_unary("/Comments/Notify")
             with mtel.scope(user_id="U7", post_id="P42", project_id="C9"):
                 metadata = (("opaque-bin", b"\xff"), ("baggage", "user_id=U9"))
@@ -69,8 +68,7 @@ def test_async_grpc_stream(init_emitter):
     init_emitter("notifications", sink=records.append)
 
     async def run():
-        policy = mtel.Propagation()
-        server = grpc.aio.server(interceptors=[AsyncServerInterceptor(policy)])
+        server = grpc.aio.server(interceptors=[AsyncServerInterceptor()])
 
         async def notify(requests, context):
             async for request in requests:
@@ -101,7 +99,7 @@ def test_async_grpc_stream(init_emitter):
         await server.start()
         try:
             async with grpc.aio.insecure_channel(
-                f"127.0.0.1:{port}", interceptors=aio_client_interceptors(policy)
+                f"127.0.0.1:{port}", interceptors=aio_client_interceptors()
             ) as channel:
                 send = channel.stream_stream("/Comments/Notify")
                 with mtel.scope(comment_id="C9"):

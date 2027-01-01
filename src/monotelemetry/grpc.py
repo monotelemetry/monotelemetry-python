@@ -6,7 +6,7 @@ from functools import partial, wraps
 
 import grpc
 
-from .propagation import Propagation, _bind
+from ._propagation import _bind, _header_updates, _incoming
 
 
 class _CallContext:
@@ -30,16 +30,17 @@ class _AsyncContext(_CallContext):
         return self._context.add_done_callback(lambda _: saved.run(callback, self))
 
 
-class _Server:
-    def __init__(self, propagation: Propagation | None = None):
-        """Choose the propagator used to read incoming metadata.
+class _Protocols:
+    def __init__(self, *, baggage: bool = True, trace_context: bool = True):
+        """Choose which headers to handle. Both protocols default to enabled.
 
-        >>> import monotelemetry as mtel
         >>> from monotelemetry.grpc import ServerInterceptor
-        >>> interceptor = ServerInterceptor(mtel.Propagation())
+        >>> server = ServerInterceptor(trace_context=False)
         """
-        self.propagation = propagation or Propagation()
+        self._options = {"baggage": baggage, "trace_context": trace_context}
 
+
+class _Server(_Protocols):
     def _wrap(self, handler, scope):
         if not isinstance(handler, grpc.RpcMethodHandler):
             return handler
@@ -99,7 +100,7 @@ class ServerInterceptor(_Server, grpc.ServerInterceptor):
         ...     server = grpc.server(pool, interceptors=[ServerInterceptor()])
         ...     _ = server.stop(None)
         """
-        scope = self.propagation._incoming(handler_call_details.invocation_metadata or ())
+        scope = _incoming(handler_call_details.invocation_metadata or (), **self._options)
         with _bind(*scope):
             return self._wrap(continuation(handler_call_details), scope)
 
@@ -117,7 +118,7 @@ class AsyncServerInterceptor(_Server, grpc.aio.ServerInterceptor):
         ...     await server.stop(None)
         >>> asyncio.run(configure())
         """
-        scope = self.propagation._incoming(handler_call_details.invocation_metadata or ())
+        scope = _incoming(handler_call_details.invocation_metadata or (), **self._options)
         with _bind(*scope):
             return self._wrap(await continuation(handler_call_details), scope)
 
@@ -131,19 +132,10 @@ class _Details(grpc.ClientCallDetails):
         return getattr(self._details, name)
 
 
-class _Client:
-    def __init__(self, propagation: Propagation | None = None):
-        """Choose the propagator used for outgoing RPCs.
-
-        >>> import monotelemetry as mtel
-        >>> from monotelemetry.grpc import ClientInterceptor
-        >>> interceptor = ClientInterceptor(mtel.Propagation())
-        """
-        self.propagation = propagation or Propagation()
-
+class _Client(_Protocols):
     def _call(self, continuation, details, request):
         metadata = details.metadata or ()
-        added = self.propagation.inject_headers(metadata)
+        added = _header_updates(metadata, **self._options)
         if added:
             items = [(k, v) for k, v in metadata if k.lower() not in added]
             items.extend(added.items())
@@ -239,7 +231,7 @@ class _StreamStream(_Client, grpc.aio.StreamStreamClientInterceptor):
 
 
 def aio_client_interceptors(
-    propagation: Propagation | None = None,
+    *, baggage: bool = True, trace_context: bool = True
 ) -> list[grpc.aio.ClientInterceptor]:
     """Return the four client interceptors required to cover all grpc.aio RPC shapes.
 
@@ -251,4 +243,7 @@ def aio_client_interceptors(
     ...         interceptors=aio_client_interceptors(),
     ...     )
     """
-    return [cls(propagation) for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)]
+    return [
+        cls(baggage=baggage, trace_context=trace_context)
+        for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)
+    ]

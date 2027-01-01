@@ -17,15 +17,13 @@ def test_empty_context_keys_are_ignored_while_empty_values_shadow_parent_fields(
             upload()
         assert mtel.context() == {"file_id": "outer"}
     assert events[0]["context"] == {"file_id": ""}
-    assert mtel.add_context(events[0], "", "ignored") is events[0]
-    assert mtel.add_context(events[0], "file_id", "other")["context"] == {"file_id": ""}
 
 
 def test_scope_decorator_method_binds_only_selected_parameters_to_the_local_emitter():
     class Indexer:
         @mtel.scope("project_id", "file_id")
         def index(self, project_id, /, pages, *, file_id="default"):
-            mtel.event("file.indexed", page_count=pages)
+            mtel.event("file.indexed", pages=pages)
             return pages
 
     events = []
@@ -43,18 +41,17 @@ def test_scope_decorator_method_binds_only_selected_parameters_to_the_local_emit
 
 
 def test_scope_decorator_restores_shadowed_baggage_on_error():
-    propagation = mtel.Propagation()
 
     @mtel.scope("file_id")
     def upload(file_id):
-        assert propagation.inject_headers() == {"baggage": "file_id=F42,project_id=P7;shared"}
+        assert mtel.inject_headers() == {"baggage": "file_id=F42,project_id=P7;shared"}
         raise OSError("save failed")
 
     headers = {"baggage": "file_id=outer;local,project_id=P7;shared"}
-    with propagation.receive(headers):
+    with mtel.receive(headers):
         with pytest.raises(OSError, match="save failed"):
             upload(file_id="F42")
-        assert propagation.inject_headers() == headers
+        assert mtel.inject_headers() == headers
 
 
 def test_async_scope_inherits_on_execution_and_follows_child_tasks():
@@ -139,17 +136,21 @@ def test_scope_decorator_rejects_unknown_and_variadic_parameters_at_decoration()
             mtel.scope(name)(upload)
 
 
-def test_scope_decorator_rejects_non_string_fields_before_entering_the_function():
+def test_scope_decorator_converts_identifiers_and_shadows_unsupported_values():
+    from uuid import UUID
+
     @mtel.scope("file_id")
     def index(file_id):
-        pytest.fail("unexpected call")
+        return mtel.context()
 
     with pytest.raises(TypeError, match="strings"):
         mtel.scope("file_id", channel=42)
-    with mtel.scope(file_id="outer"):
-        with pytest.raises(TypeError, match="strings"):
-            index(42)
-        assert mtel.context() == {"file_id": "outer"}
+    with mtel.scope(file_id="outer", project="P7"):
+        for value in (42, 0, UUID(int=42), ""):
+            assert index(value) == {"file_id": str(value), "project": "P7"}
+        for value in (None, False, object()):
+            assert index(file_id=value) == {"project": "P7"}
+        assert mtel.context() == {"file_id": "outer", "project": "P7"}
 
 
 def test_scope_decorator_rejects_generators_before_iteration():
