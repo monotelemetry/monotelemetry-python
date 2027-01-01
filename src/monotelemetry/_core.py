@@ -561,8 +561,9 @@ def scope(*names: str, **fields: str) -> AbstractContextManager[None] | Callable
 
     Keyword arguments supply literal values. A decorator can also name parameters
     to bind when the sync or async function runs. A literal wins if both supply
-    the same key. Empty keys are ignored. Unknown parameter names fail at
-    decoration time. Use a with block for generators.
+    the same key. Bound values must be strings. A non-string parameter value
+    raises TypeError before the function body runs. Empty keys are ignored.
+    Unknown parameter names fail at decoration time. Use a with block for generators.
 
     >>> import monotelemetry as mtel
     >>> @mtel.scope("file_id", channel="api")

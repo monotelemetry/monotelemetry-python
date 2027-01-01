@@ -46,34 +46,34 @@ def _span_record(event: Event) -> bool:
     )
 
 
-def _trace(event: Event) -> tuple[int, int, int] | None:
-    summary = _span_record(event)
-    source = event["source"]
-    if summary or type(source.get("trace_flags")) is int:
-        fields = event["context"]
-        trace_id = fields.get("trace_id", "")
-        span_id = fields.get("span_id", "")
-        flags = (event["body"] if summary else source).get("trace_flags")
-        if (
-            len(trace_id) != 32
-            or len(span_id) != 16
-            or type(flags) is not int
-            or not 0 <= flags <= 255
-            or any(c not in "0123456789abcdef" for c in trace_id + span_id)
-        ):
-            return None
-        trace, span = int(trace_id, 16), int(span_id, 16)
-        return (trace, span, flags) if trace and span else None
-    if not _delivering.get():
+def _trace(event: Event, is_span: bool) -> tuple[int, int, int] | None:
+    fields = event["context"]
+    trace_id = fields.get("trace_id")
+    span_id = fields.get("span_id")
+    active = _current_span() if not is_span and _delivering.get() else None
+    if "trace_id" not in fields and "span_id" not in fields:
+        if active and active.is_valid:
+            return active.trace_id, active.span_id, active.trace_flags
         return None
-    active = _current_span()
-    if active and active.is_valid:
-        return active.trace_id, active.span_id, active.trace_flags
-    return None
+    if (
+        not isinstance(trace_id, str)
+        or not isinstance(span_id, str)
+        or len(trace_id) != 32
+        or len(span_id) != 16
+        or any(c not in "0123456789abcdef" for c in trace_id + span_id)
+    ):
+        return None
+    trace, span = int(trace_id, 16), int(span_id, 16)
+    if not trace or not span:
+        return None
+    flags = 0
+    if active and active.trace_id == trace and active.span_id == span:
+        flags = active.trace_flags
+    return trace, span, flags
 
 
 def _enrich(event: Event) -> Event:
-    if _span_record(event) or type(event["source"].get("trace_flags")) is int:
+    if _span_record(event):
         return event
     span = _current_span()
     if not span or not span.is_valid:

@@ -7,8 +7,6 @@ from ._context import _capture, _suppressed
 def _source(span, attributes, *, event=None):
     scope = span.instrumentation_scope
     source = {}
-    if event is not None:
-        source["trace_flags"] = int(span.get_span_context().trace_flags)
     if event is not None and (count := getattr(event, "dropped_attributes", 0)):
         source["dropped_attributes_count"] = count
     if scope:

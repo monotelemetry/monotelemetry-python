@@ -110,20 +110,17 @@ def _encode(event: Event, resource: Resource | None):
     body = event["body"].copy()
     local = source.copy()
     is_span = _span_record(event)
-    is_event = not is_span and type(source.get("trace_flags")) is int
     dropped = 0
-    if is_span or is_event:
-        count = (body if is_span else local).get("dropped_attributes_count")
+    if is_span:
+        count = body.get("dropped_attributes_count")
         if type(count) is int and count > 0:
-            dropped = count
-            if is_event:
-                del local["dropped_attributes_count"]
+            dropped = body.pop("dropped_attributes_count")
     if resource is None:
-        resource = _resource(source, local, is_span or is_event)
+        resource = _resource(source, local, is_span)
     fields = event["context"].copy()
     attrs: dict[str, object] = {}
     component = source.get("component")
-    if isinstance(component, str) and component and (is_span or is_event):
+    if isinstance(component, str) and component and is_span:
         scope = InstrumentationScope(
             local.pop("component"),
             local.pop("scope_version", None)
@@ -179,29 +176,25 @@ def _encode(event: Event, resource: Resource | None):
             attrs[mapped] = remaining.pop(key)
         if remaining:
             body["error"] = remaining
-    if is_span or is_event:
-        extra = body if is_event else body.get("attributes")
+    if is_span:
+        extra = body.get("attributes")
         if isinstance(extra, Mapping):
             remaining = {}
             for key, value in extra.items():
                 prefix, _, field = key.partition(".")
                 if (
                     key not in {"", "body", "source", "context", "body.attributes"}
-                    and not (prefix == "body" and is_span and field in body)
+                    and not (prefix == "body" and field in body)
                     and not (prefix == "source" and field in local)
                     and not (prefix == "context" and field in fields)
                 ):
                     attrs[key] = value
                 else:
                     remaining[key] = value
-            if is_event:
-                body = remaining
-            elif remaining:
+            if remaining:
                 body["attributes"] = remaining
             else:
                 body.pop("attributes", None)
-        if is_span and dropped:
-            del body["dropped_attributes_count"]
     location = source.get("code_location")
     if isinstance(location, str):
         path, _, line = location.rpartition(":")
@@ -223,12 +216,12 @@ def _encode(event: Event, resource: Resource | None):
     whole, _, fraction = instant[:-6].partition(".")
     timestamp = datetime.fromisoformat(whole + instant[-6:])
     context = _NO_SPAN
-    if identity := _trace(event):
+    if identity := _trace(event, is_span):
         trace_id, span_id, flags = identity
-        if is_span and body.get("trace_flags") == flags:
-            del body["trace_flags"]
-        elif is_event:
-            del local["trace_flags"]
+        if is_span:
+            raw = body.get("trace_flags")
+            if type(raw) is int and 0 <= raw <= 255:
+                flags = body.pop("trace_flags")
         span = NonRecordingSpan(SpanContext(trace_id, span_id, False, TraceFlags(flags)))
         context = set_span_in_context(span, Context())
         if fields.get("trace_id") == f"{trace_id:032x}":
@@ -257,7 +250,11 @@ def _encode(event: Event, resource: Resource | None):
 
 
 class OpenTelemetrySink:
-    """Export events to an OpenTelemetry log provider or processor."""
+    """Export events to an OpenTelemetry log provider or processor.
+
+    A valid pair of context IDs takes precedence over the active span.
+    Partial or invalid IDs stay as attributes without a trace link.
+    """
 
     def __init__(self, provider: LoggerProvider):
         """Use an existing provider and its configured resource. The caller owns provider shutdown.

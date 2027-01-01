@@ -3,7 +3,7 @@ import asyncio
 import httpx
 
 import monotelemetry as mtel
-from monotelemetry.http import ASGI, httpx_hooks
+from monotelemetry.http import ASGI, mount_httpx
 
 PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
 
@@ -20,15 +20,27 @@ def test_trace_pair_is_scoped_to_the_request_and_output():
         with mtel.scope(comment_id="C7"):
             first.event(post)
             second.event(post)
-            request = httpx.Request("POST", "http://internal/next")
-            hook = httpx_hooks()["request"][0]
-            hook(request)
-            assert request.headers["traceparent"] == PARENT.replace("4bf9", post)
-            assert request.headers["tracestate"] == "vendor=" + post
-            assert request.headers["baggage"] == f"comment_id=C7,post_id={post};origin=edge;flag"
-            request.url = httpx.URL("https://external/")
-            hook(request)
-            assert not {"baggage", "traceparent", "tracestate"}.intersection(request.headers)
+
+            def handle(request):
+                assert request.headers["traceparent"] == PARENT.replace("4bf9", post)
+                assert request.headers["tracestate"] == "vendor=" + post
+                assert (
+                    request.headers["baggage"] == f"comment_id=C7,post_id={post};origin=edge;flag"
+                )
+                return httpx.Response(307, headers={"location": "https://external/"})
+
+            def external(request):
+                assert not {"baggage", "traceparent", "tracestate"}.intersection(request.headers)
+                return httpx.Response(200)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle),
+                mounts={"https://external": httpx.MockTransport(external)},
+                follow_redirects=True,
+            ) as client:
+                mount_httpx(client)
+                response = await client.post("http://internal/next")
+                assert response.status_code == 200
 
     async def run(post):
         headers = [
@@ -131,9 +143,13 @@ def test_combined_header_limits_and_bad_encoding():
 def test_baggage_merges_into_a_single_outgoing_header():
     existing = [("baggage", "tenant=;origin=edge"), ("Baggage", "team=a")]
     assert mtel.inject_headers(existing) == [("baggage", "tenant=;origin=edge,team=a")]
-    request = httpx.Request("GET", "http://internal/next", headers=existing)
-    httpx_hooks()["request"][0](request)
-    assert request.headers.get_list("baggage") == ["tenant=;origin=edge,team=a"]
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        event_hooks={"request": [lambda request: request.headers.update(existing)]},
+    ) as client:
+        mount_httpx(client)
+        response = client.get("http://internal/next")
+        assert response.request.headers.get_list("baggage") == ["tenant=;origin=edge,team=a"]
     with mtel.scope(tenant="local", user="U7"):
         merged = mtel.inject_headers(existing)
         assert merged == [("baggage", "tenant=;origin=edge,team=a,user=U7")]
