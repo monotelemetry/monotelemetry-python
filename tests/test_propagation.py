@@ -4,6 +4,7 @@ import httpx
 
 import monotelemetry as mtel
 from monotelemetry.http import ASGI, mount_httpx
+from monotelemetry.tracecontext import TraceIdSink
 
 PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
 
@@ -12,7 +13,7 @@ def test_trace_pair_is_scoped_to_the_request_and_output():
     plain = []
     enriched = []
     first = mtel.Emitter("comments", sink=plain.append)
-    second = mtel.Emitter("comments", sink=mtel.TraceIdSink(enriched.append))
+    second = mtel.Emitter("comments", sink=TraceIdSink(enriched.append))
 
     async def app(scope, receive, send):
         await asyncio.sleep(0)
@@ -75,7 +76,7 @@ def test_trace_fields_in_baggage_are_independent():
         "tracestate": "vendor=one",
     }
     events = []
-    emitter = mtel.Emitter("comments", sink=mtel.TraceIdSink(events.append))
+    emitter = mtel.Emitter("comments", sink=TraceIdSink(events.append))
     with mtel.receive(headers):
         emitter.event("comment.posted")
         assert mtel.inject_headers() == headers
@@ -222,10 +223,10 @@ def test_forwarding_is_independent_of_active_spans():
     app = mtel.Emitter(
         sink=mtel.MultiSink(
             plain.append,
-            mtel.TraceIdSink(remote.append),
+            TraceIdSink(remote.append),
             otel.SpanContextSink(active.append),
-            mtel.TraceIdSink(otel.SpanContextSink(first.append)),
-            otel.SpanContextSink(mtel.TraceIdSink(second.append)),
+            TraceIdSink(otel.SpanContextSink(first.append)),
+            otel.SpanContextSink(TraceIdSink(second.append)),
         )
     )
     headers = {"traceparent": PARENT, "tracestate": "vendor=1", "baggage": "post_id=P42"}
@@ -273,9 +274,10 @@ def test_events_and_propagation_do_not_load_opentelemetry():
             """
 import sys
 import monotelemetry as mtel
+from monotelemetry.tracecontext import TraceIdSink
 
 events = []
-app = mtel.Emitter(sink=mtel.TraceIdSink(events.append))
+app = mtel.Emitter(sink=TraceIdSink(events.append))
 with mtel.receive({"baggage": "post_id=P42"}):
     app.event("comment.posted")
     assert mtel.inject_headers() == {"baggage": "post_id=P42"}
@@ -301,3 +303,18 @@ def test_injection_copies_headers_and_preserves_unrelated_repeated_metadata():
         assert mtel.inject_headers(outgoing) == outgoing
         assert mtel.inject_headers(iter(pairs)) == [*pairs, ("baggage", "file_id=F42")]
     assert original == {"Authorization": "token", "Baggage": "tenant=acme", "baggage": "team=a"}
+
+
+def test_protocol_options_preserve_existing_headers_and_local_context():
+    parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    headers = {"baggage": "a=b", "traceparent": parent}
+    with mtel.receive(headers):
+        assert mtel.inject_headers(baggage=False) == {"traceparent": parent}
+        assert mtel.inject_headers(trace_context=False) == {"baggage": "a=b"}
+        assert mtel.inject_headers({"baggage": "x=y"}, baggage=False, trace_context=False) == {
+            "baggage": "x=y"
+        }
+    with mtel.receive(headers, trace_context=False):
+        assert mtel.inject_headers() == {"baggage": "a=b"}
+    with mtel.receive(headers, baggage=False):
+        assert mtel.inject_headers() == {"traceparent": parent}

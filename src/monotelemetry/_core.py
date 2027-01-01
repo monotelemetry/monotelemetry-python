@@ -561,8 +561,8 @@ def scope(*names: str, **fields: str) -> AbstractContextManager[None] | Callable
 
     Keyword arguments supply literal values. A decorator can also name parameters
     to bind when the sync or async function runs. A literal wins if both supply
-    the same key. Bound values must be strings. A non-string parameter value
-    raises TypeError before the function body runs. Empty keys are ignored.
+    the same key. Captured strings, integers and UUIDs become strings. Other parameter values
+    hide the inherited key. Explicit fields must be strings. Empty keys are ignored.
     Unknown parameter names fail at decoration time. Use a with block for generators.
 
     >>> import monotelemetry as mtel
@@ -594,6 +594,7 @@ def _check_fields(fields: dict[str, str]) -> None:
 
 def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
     import inspect
+    from uuid import UUID
 
     if inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func):
         raise TypeError("Use an explicit scope around generator iteration")
@@ -620,10 +621,21 @@ def _scoped(names: tuple[str, ...], fields: dict[str, str], func: _F) -> _F:
         if sig is None:
             return _activate(fields, inherit=True)
         bound = sig.bind(*args, **kwargs).arguments
-        values = {name: bound.get(name, default) for name, default in defaults.items()}
+        current = _bindings()
+        values = current.values.copy()
+        for name, default in defaults.items():
+            value = bound.get(name, default)
+            if isinstance(value, str):
+                values[name] = value
+            elif type(value) is int or isinstance(value, UUID):
+                values[name] = str(value)
+            else:
+                values.pop(name, None)
         values.update(fields)
-        _check_fields(values)
-        return _activate(values, inherit=True)
+        metadata = {
+            k: v for k, v in current.metadata.items() if k not in fields and k not in defaults
+        }
+        return _activate(values, metadata)
 
     if inspect.iscoroutinefunction(func):
 

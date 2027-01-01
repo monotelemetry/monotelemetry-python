@@ -3,20 +3,15 @@
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from contextvars import ContextVar
 from typing import cast, overload
 from urllib.parse import quote, unquote
 
-from ._core import Event, Sink, _activate, _Bindings, _bindings, _Wrapper
+from ._core import _activate, _Bindings, _bindings
+from .tracecontext import _REMOTE, _parse
 
 _Headers = Mapping[str, str | bytes] | Iterable[tuple[str, str | bytes]]
 _VALID_KEY = re.compile(r"[a-zA-Z0-9!#$%&'*+.^_`|~-]+")
 _INVALID_VALUE = re.compile(r'[^\x21-\x7e]|["\\,;]|%(?![a-fA-F0-9]{2})')
-_PARENT = re.compile(r"[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(?:-[!-~]+)?")
-_STATE_KEY = re.compile(
-    r"[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13}"
-)
-_REMOTE: ContextVar[tuple[str, str] | None] = ContextVar("monotelemetry.remote", default=None)
 
 
 def _header_items(headers: _Headers) -> Iterable[tuple[str, str | bytes]]:
@@ -37,23 +32,6 @@ def _properties(parts: list[str]) -> str | None:
     return "".join(result)
 
 
-def _valid_state(state: str) -> bool:
-    if len(state) > 8192:
-        return False
-    seen = set()
-    for member in state.split(","):
-        member = member.strip(" \t")
-        if not member:
-            continue
-        key, _, value = member.partition("=")
-        if len(seen) >= 32 or key in seen or not _STATE_KEY.fullmatch(key):
-            return False
-        if "=" in value or not re.fullmatch(r"[ -~]{1,256}", value):
-            return False
-        seen.add(key)
-    return bool(seen)
-
-
 @contextmanager
 def _bind(bindings: _Bindings, remote: tuple[str, str] | None) -> Iterator[None]:
     local = _bindings()
@@ -65,27 +43,6 @@ def _bind(bindings: _Bindings, remote: tuple[str, str] | None) -> Iterator[None]
             yield
     finally:
         _REMOTE.reset(token)
-
-
-class TraceIdSink(_Wrapper):
-    """Copy the incoming W3C trace ID when both trace_id and span_id are absent.
-
-    >>> import monotelemetry as mtel
-    >>> events = []
-    >>> parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-    >>> with mtel.receive({"traceparent": parent}):
-    ...     with mtel.Emitter(sink=mtel.TraceIdSink(events.append)) as app:
-    ...         app.event("file.indexed")
-    >>> events[0]["context"]["trace_id"]
-    '4bf92f3577b34da6a3ce929d0e0e4736'
-    """
-
-    def _deliver(self, sink: Sink, event: Event) -> None:
-        remote = _REMOTE.get()
-        fields = event["context"]
-        if remote and "trace_id" not in fields and "span_id" not in fields:
-            event = {**event, "context": {**fields, "trace_id": remote[0][3:35]}}
-        sink(event)
 
 
 def _baggage(existing: str) -> str | None:
@@ -146,40 +103,27 @@ def _decode(headers: Iterable[str]) -> _Bindings:
 
 
 def _incoming(
-    headers: Iterable[tuple[str, str | bytes]],
+    headers: Iterable[tuple[str, str | bytes]], *, baggage: bool = True, trace_context: bool = True
 ) -> tuple[_Bindings, tuple[str, str] | None]:
-    baggage, parents, states = [], [], []
+    members, parents, states = [], [], []
     for key, value in headers:
         key = key.lower()
         if isinstance(value, bytes):
             if key not in ("baggage", "traceparent", "tracestate") or not value.isascii():
                 continue
             value = value.decode("ascii")
-        if key == "baggage":
-            baggage.append(value)
-        elif key == "traceparent":
+        if key == "baggage" and baggage:
+            members.append(value)
+        elif trace_context and key == "traceparent":
             parents.append(value.strip(" \t"))
-        elif key == "tracestate":
+        elif trace_context and key == "tracestate":
             states.append(value)
-    fields = _decode(baggage)
-    if len(parents) != 1:
-        return fields, None
-    parent = parents[0]
-    if (
-        len(parent) > 512
-        or "," in parent
-        or not _PARENT.fullmatch(parent)
-        or parent.startswith("ff")
-        or (parent.startswith("00") and len(parent) != 55)
-        or parent[3:35] == "0" * 32
-        or parent[36:52] == "0" * 16
-    ):
-        return fields, None
-    state = ",".join(states)
-    return fields, (parent, state if _valid_state(state) else "")
+    return _decode(members), _parse(parents, states) if trace_context else _REMOTE.get()
 
 
-def receive(headers: _Headers) -> AbstractContextManager[None]:
+def receive(
+    headers: _Headers, *, baggage: bool = True, trace_context: bool = True
+) -> AbstractContextManager[None]:
     """Bind incoming fields for the block, preserving local values and restoring them on exit.
 
     >>> import monotelemetry as mtel
@@ -187,23 +131,32 @@ def receive(headers: _Headers) -> AbstractContextManager[None]:
     ...     mtel.context()
     {'file_id': 'F42'}
     """
-    return _bind(*_incoming(_header_items(headers)))
+    return _bind(*_incoming(_header_items(headers), baggage=baggage, trace_context=trace_context))
 
 
 @overload
-def inject_headers(headers: None = None) -> dict[str, str]: ...
+def inject_headers(
+    headers: None = None, *, baggage: bool = True, trace_context: bool = True
+) -> dict[str, str]: ...
 
 
 @overload
-def inject_headers(headers: Mapping[str, str | bytes]) -> dict[str, str | bytes]: ...
+def inject_headers(
+    headers: Mapping[str, str | bytes], *, baggage: bool = True, trace_context: bool = True
+) -> dict[str, str | bytes]: ...
 
 
 @overload
-def inject_headers(headers: Iterable[tuple[str, str | bytes]]) -> list[tuple[str, str | bytes]]: ...
+def inject_headers(
+    headers: Iterable[tuple[str, str | bytes]], *, baggage: bool = True, trace_context: bool = True
+) -> list[tuple[str, str | bytes]]: ...
 
 
 def inject_headers(
     headers: _Headers | None = None,
+    *,
+    baggage: bool = True,
+    trace_context: bool = True,
 ) -> dict[str, str | bytes] | list[tuple[str, str | bytes]]:
     """Copy outgoing headers and add missing fields. Either trace header prevents trace injection.
 
@@ -218,9 +171,9 @@ def inject_headers(
     ('project_id=P7,file_id=F42', 'application/json')
     """
     if headers is None:
-        return _header_updates(())
+        return _header_updates((), baggage=baggage, trace_context=trace_context)
     items = list(_header_items(headers))
-    updates = _header_updates(items)
+    updates = _header_updates(items, baggage=baggage, trace_context=trace_context)
     replaced = set()
     result: list[tuple[str, str | bytes]] = []
     for key, value in items:
@@ -234,28 +187,30 @@ def inject_headers(
     return dict(result) if isinstance(headers, Mapping) else result
 
 
-def _header_updates(headers: Iterable[tuple[str, str | bytes]]) -> dict[str, str]:
-    baggage: list[str] | None = []
+def _header_updates(
+    headers: Iterable[tuple[str, str | bytes]], *, baggage: bool = True, trace_context: bool = True
+) -> dict[str, str]:
+    members: list[str] | None = [] if baggage else None
     has_trace = False
     for key, value in headers:
         key = key.lower()
         if key in ("traceparent", "tracestate"):
             has_trace = True
-        elif key == "baggage" and baggage is not None:
+        elif key == "baggage" and members is not None:
             if isinstance(value, bytes):
                 if not value.isascii():
-                    baggage = None
+                    members = None
                     continue
                 value = value.decode("ascii")
-            baggage.append(value)
+            members.append(value)
     result = {}
-    if baggage is not None:
-        existing = ",".join(baggage)
+    if members is not None:
+        existing = ",".join(members)
         value = _baggage(existing)
-        if value is not None and (value != existing or len(baggage) > 1):
+        if value is not None and (value != existing or len(members) > 1):
             result["baggage"] = value
     remote = _REMOTE.get()
-    if remote and not has_trace:
+    if trace_context and remote and not has_trace:
         parent, state = remote
         result["traceparent"] = parent
         if state:

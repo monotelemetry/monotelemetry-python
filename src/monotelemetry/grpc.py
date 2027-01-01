@@ -30,7 +30,17 @@ class _AsyncContext(_CallContext):
         return self._context.add_done_callback(lambda _: saved.run(callback, self))
 
 
-class _Server:
+class _Protocols:
+    def __init__(self, *, baggage: bool = True, trace_context: bool = True):
+        """Choose which headers to handle. Both protocols default to enabled.
+
+        >>> from monotelemetry.grpc import ServerInterceptor
+        >>> server = ServerInterceptor(trace_context=False)
+        """
+        self._options = {"baggage": baggage, "trace_context": trace_context}
+
+
+class _Server(_Protocols):
     def _wrap(self, handler, scope):
         if not isinstance(handler, grpc.RpcMethodHandler):
             return handler
@@ -90,7 +100,7 @@ class ServerInterceptor(_Server, grpc.ServerInterceptor):
         ...     server = grpc.server(pool, interceptors=[ServerInterceptor()])
         ...     _ = server.stop(None)
         """
-        scope = _incoming(handler_call_details.invocation_metadata or ())
+        scope = _incoming(handler_call_details.invocation_metadata or (), **self._options)
         with _bind(*scope):
             return self._wrap(continuation(handler_call_details), scope)
 
@@ -108,7 +118,7 @@ class AsyncServerInterceptor(_Server, grpc.aio.ServerInterceptor):
         ...     await server.stop(None)
         >>> asyncio.run(configure())
         """
-        scope = _incoming(handler_call_details.invocation_metadata or ())
+        scope = _incoming(handler_call_details.invocation_metadata or (), **self._options)
         with _bind(*scope):
             return self._wrap(await continuation(handler_call_details), scope)
 
@@ -122,10 +132,10 @@ class _Details(grpc.ClientCallDetails):
         return getattr(self._details, name)
 
 
-class _Client:
+class _Client(_Protocols):
     def _call(self, continuation, details, request):
         metadata = details.metadata or ()
-        added = _header_updates(metadata)
+        added = _header_updates(metadata, **self._options)
         if added:
             items = [(k, v) for k, v in metadata if k.lower() not in added]
             items.extend(added.items())
@@ -220,7 +230,9 @@ class _StreamStream(_Client, grpc.aio.StreamStreamClientInterceptor):
         return await self._call(continuation, client_call_details, request_iterator)
 
 
-def aio_client_interceptors() -> list[grpc.aio.ClientInterceptor]:
+def aio_client_interceptors(
+    *, baggage: bool = True, trace_context: bool = True
+) -> list[grpc.aio.ClientInterceptor]:
     """Return the four client interceptors required to cover all grpc.aio RPC shapes.
 
     >>> import grpc
@@ -231,4 +243,7 @@ def aio_client_interceptors() -> list[grpc.aio.ClientInterceptor]:
     ...         interceptors=aio_client_interceptors(),
     ...     )
     """
-    return [cls() for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)]
+    return [
+        cls(baggage=baggage, trace_context=trace_context)
+        for cls in (_UnaryUnary, _UnaryStream, _StreamUnary, _StreamStream)
+    ]

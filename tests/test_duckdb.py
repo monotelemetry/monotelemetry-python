@@ -12,6 +12,7 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_s
 import monotelemetry as mtel
 from monotelemetry import opentelemetry as otel
 from monotelemetry.duckdb import DuckDBSink
+from monotelemetry.tracecontext import TraceIdSink
 
 SCHEMA = files(mtel).joinpath("schemas/duckdb/schema.sql").read_text(encoding="utf-8")
 COMMENT = mtel.Event(
@@ -134,7 +135,7 @@ def test_emitter_drains_filtered_outputs_and_preserves_exceptions():
         db.execute("CREATE TABLE incomplete (name VARCHAR)")
         bad = DuckDBSink(db, "incomplete")
         good = mtel.FilterSink.by_name(DuckDBSink(db), alternate)
-        app = mtel.init("worker", sink=mtel.MultiSink(bad, mtel.TraceIdSink(good)))
+        app = mtel.init("worker", sink=mtel.MultiSink(bad, TraceIdSink(good)))
         for index in range(6):
             mtel.event("task.failed", index=index, error=TimeoutError("offline"))
         app.flush()
@@ -219,9 +220,7 @@ def test_shared_database_sink_stays_open_for_the_last_emitter(close_default_firs
         app = mtel.init("uploads", service_version="2.4.1", sink=sink)
         worker = mtel.Emitter(
             "indexer",
-            sink=mtel.MultiSink(
-                mtel.TraceIdSink(sink), mtel.FilterSink.by_name(sink, lambda _: False)
-            ),
+            sink=mtel.MultiSink(TraceIdSink(sink), mtel.FilterSink.by_name(sink, lambda _: False)),
         )
         first, last = (app, worker) if close_default_first else (worker, app)
         with mtel.scope(file_id="F42"):

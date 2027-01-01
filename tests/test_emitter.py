@@ -13,6 +13,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 import monotelemetry as mtel
 from monotelemetry.opentelemetry import SpanContextSink, SpanEventProcessor
+from monotelemetry.tracecontext import TraceIdSink
 
 
 def test_local_emitter_precedence_and_restoration(init_emitter):
@@ -104,6 +105,7 @@ from comments import post
 post("before")
 sys.path.insert(0, sys.argv[3])
 import monotelemetry as mtel
+from monotelemetry.tracecontext import TraceIdSink
 
 events = []
 mtel.init("api", sink=events.append)
@@ -277,7 +279,7 @@ def test_fanout_checks_names_before_building_and_filters_each_branch():
     plain, enriched, accepted = [], [], []
     sink = mtel.MultiSink(
         mtel.FilterSink.by_name(plain.append, lambda name: name == "sent"),
-        mtel.TraceIdSink(
+        TraceIdSink(
             mtel.FilterSink.by_name(
                 mtel.FilterSink.by_event(enriched.append, lambda event: event["body"]["ok"]),
                 lambda name: name == "sent",

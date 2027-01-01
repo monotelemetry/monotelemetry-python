@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 class ASGI:
     """Wrap an ASGI application to bind incoming context on HTTP and WebSocket requests."""
 
-    def __init__(self, app):
+    def __init__(self, app, *, baggage: bool = True, trace_context: bool = True):
         """Wrap an ASGI application before serving trusted requests.
 
         >>> from fastapi import FastAPI
@@ -20,6 +20,7 @@ class ASGI:
         >>> app = ASGI(FastAPI())
         """
         self.app = app
+        self._protocols = {"baggage": baggage, "trace_context": trace_context}
 
     async def __call__(self, scope, receive, send):
         """Run the application with incoming headers bound until the call finishes.
@@ -38,14 +39,14 @@ class ASGI:
         headers = (
             (key.decode("latin-1"), value.decode("latin-1")) for key, value in scope["headers"]
         )
-        with _propagation.receive(headers):
+        with _propagation.receive(headers, **self._protocols):
             return await self.app(scope, receive, send)
 
 
 class WSGI:
     """Bind incoming context for a WSGI request, including response iteration."""
 
-    def __init__(self, app):
+    def __init__(self, app, *, baggage: bool = True, trace_context: bool = True):
         """Wrap a WSGI application before serving trusted requests.
 
         >>> from flask import Flask
@@ -54,6 +55,7 @@ class WSGI:
         >>> app.wsgi_app = WSGI(app.wsgi_app)
         """
         self.app = app
+        self._protocols = {"baggage": baggage, "trace_context": trace_context}
 
     def __call__(self, environ, start_response):
         """Yield response chunks with the request context active.
@@ -70,7 +72,7 @@ class WSGI:
             for name in ("BAGGAGE", "TRACEPARENT", "TRACESTATE")
             if "HTTP_" + name in environ
         )
-        with _propagation.receive(headers):
+        with _propagation.receive(headers, **self._protocols):
             response = self.app(environ, start_response)
             try:
                 for chunk in response:
@@ -80,7 +82,13 @@ class WSGI:
                     response.close()
 
 
-def mount_httpx(client: "httpx.Client | httpx.AsyncClient", origin: str | None = None) -> None:
+def mount_httpx(
+    client: "httpx.Client | httpx.AsyncClient",
+    origin: str | None = None,
+    *,
+    baggage: bool = True,
+    trace_context: bool = True,
+) -> None:
     """Add a propagation hook to an HTTPX Client or AsyncClient before its first request.
 
     Supply a trusted origin for a shared client. Without one, every initial destination
@@ -117,7 +125,9 @@ def mount_httpx(client: "httpx.Client | httpx.AsyncClient", origin: str | None =
                     request.headers.pop(key, None)
                 else:
                     request.headers[key] = before
-        added = _propagation._header_updates(request.headers.multi_items())
+        added = _propagation._header_updates(
+            request.headers.multi_items(), baggage=baggage, trace_context=trace_context
+        )
         request.extensions["monotelemetry.injected"] = {
             key: (request.headers.get(key), value) for key, value in added.items()
         }
@@ -131,7 +141,9 @@ def mount_httpx(client: "httpx.Client | httpx.AsyncClient", origin: str | None =
     )
 
 
-def mount_requests(session, origin: str) -> None:
+def mount_requests(
+    session, origin: str, *, baggage: bool = True, trace_context: bool = True
+) -> None:
     """Enable context propagation on a requests session for one trusted origin.
 
     >>> import requests
@@ -176,7 +188,9 @@ def mount_requests(session, origin: str) -> None:
         def send(self, request, **options):
             if getattr(request, "_mtel_cross_origin", False):
                 return self.adapter.send(request, **options)
-            added = _propagation._header_updates(request.headers.items())
+            added = _propagation._header_updates(
+                request.headers.items(), baggage=baggage, trace_context=trace_context
+            )
             if added:
                 request = request.copy()
                 request.headers.update(added)

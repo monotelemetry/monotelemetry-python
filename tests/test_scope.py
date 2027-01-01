@@ -136,17 +136,21 @@ def test_scope_decorator_rejects_unknown_and_variadic_parameters_at_decoration()
             mtel.scope(name)(upload)
 
 
-def test_scope_decorator_rejects_non_string_fields_before_entering_the_function():
+def test_scope_decorator_converts_identifiers_and_shadows_unsupported_values():
+    from uuid import UUID
+
     @mtel.scope("file_id")
     def index(file_id):
-        pytest.fail("unexpected call")
+        return mtel.context()
 
     with pytest.raises(TypeError, match="strings"):
         mtel.scope("file_id", channel=42)
-    with mtel.scope(file_id="outer"):
-        with pytest.raises(TypeError, match="strings"):
-            index(42)
-        assert mtel.context() == {"file_id": "outer"}
+    with mtel.scope(file_id="outer", project="P7"):
+        for value in (42, 0, UUID(int=42), ""):
+            assert index(value) == {"file_id": str(value), "project": "P7"}
+        for value in (None, False, object()):
+            assert index(file_id=value) == {"project": "P7"}
+        assert mtel.context() == {"file_id": "outer", "project": "P7"}
 
 
 def test_scope_decorator_rejects_generators_before_iteration():
