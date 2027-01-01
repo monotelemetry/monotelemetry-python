@@ -38,6 +38,11 @@ else:
     )
 
 _NO_SPAN = set_span_in_context(INVALID_SPAN, Context())
+_EXCEPTION_KEYS = {
+    "exc_text": "exception.stacktrace",
+    "exc_type": "exception.type",
+    "exc_message": "exception.message",
+}
 _RESOURCE_KEYS = {
     "service": "service.name",
     "service_version": "service.version",
@@ -163,11 +168,17 @@ def _encode(event: Event, resource: Resource | None):
     if isinstance(body.get("stack_info"), str):
         attrs["code.stacktrace"] = body.pop("stack_info")
     if isinstance(body.get("exc_text"), str):
-        attrs["exception.stacktrace"] = body.pop("exc_text")
-        if isinstance(body.get("exc_type"), str):
-            attrs["exception.type"] = body.pop("exc_type")
-        if isinstance(body.get("exc_message"), str):
-            attrs["exception.message"] = body.pop("exc_message")
+        for key, mapped in _EXCEPTION_KEYS.items():
+            if isinstance(body.get(key), str):
+                attrs[mapped] = body.pop(key)
+    elif isinstance(error := body.get("error"), Mapping) and all(
+        isinstance(error.get(key), str) for key in _EXCEPTION_KEYS
+    ):
+        remaining = dict(body.pop("error"))
+        for key, mapped in _EXCEPTION_KEYS.items():
+            attrs[mapped] = remaining.pop(key)
+        if remaining:
+            body["error"] = remaining
     if is_span or is_event:
         extra = body if is_event else body.get("attributes")
         if isinstance(extra, Mapping):

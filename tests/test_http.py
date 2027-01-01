@@ -816,6 +816,38 @@ def test_buffered_events_keep_observation_time_and_ignore_the_replay_span(init_e
         assert not record.trace_id and not record.span_id and not record.flags
 
 
+def test_direct_exceptions_map_to_otlp_without_changing_the_original_event():
+    captured = []
+    with mtel.Emitter(sink=captured.append).scope():
+        try:
+            raise ValueError("invalid comment")
+        except ValueError as exc:
+            mtel.event("comment.failed", error=exc, cause=exc)
+    original = captured[0]
+    replay = json.loads(json.dumps(original))
+    replay["body"]["error"]["attempt"] = 2
+    with collect_logs() as (records, sink):
+        sink(original)
+        sink(replay)
+        mtel.event("comment.rejected", error={"exc_type": "custom", "exc_text": "note"})
+        mtel.event("comment.skipped", exc_text="primary", error=ValueError("secondary"))
+    assert original["body"]["error"] == original["body"]["cause"]
+    assert replay["body"]["error"] == {**original["body"]["error"], "attempt": 2}
+    direct, edited, partial, conflict = [{a.key: a.value for a in r.attributes} for r in records]
+    for attrs in (direct, edited):
+        assert attrs["exception.type"].string_value == "ValueError"
+        assert attrs["exception.message"].string_value == "invalid comment"
+        assert attrs["exception.stacktrace"].string_value == original["body"]["error"]["exc_text"]
+        assert fields(attrs["body.cause"])["exc_type"].string_value == "ValueError"
+    assert "body.error" not in direct
+    assert fields(edited["body.error"])["attempt"].int_value == 2
+    assert not any(key.startswith("exception.") for key in partial)
+    assert fields(partial["body.error"])["exc_text"].string_value == "note"
+    assert conflict["exception.stacktrace"].string_value == "primary"
+    assert "exception.message" not in conflict
+    assert fields(conflict["body.error"])["exc_message"].string_value == "secondary"
+
+
 def test_python_exceptions_keep_tracebacks_and_instrumentation_scopes():
     resources = []
     handler = mtel.LoggingHandler()
