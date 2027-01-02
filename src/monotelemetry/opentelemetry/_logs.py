@@ -310,7 +310,10 @@ class OpenTelemetrySink:
         return sink
 
     def flush(self) -> None:
-        """Force a processor flush. For an external provider, call its force_flush method directly.
+        """Force a processor flush. Both Emitter.flush() and Emitter.close() call this method.
+
+        Shut down the processor separately. If you supplied a logger provider instead,
+        flush and shut down that provider yourself.
 
         >>> from monotelemetry.opentelemetry import OpenTelemetrySink
         >>> from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
