@@ -318,3 +318,22 @@ def test_protocol_options_preserve_existing_headers_and_local_context():
         assert mtel.inject_headers() == {"baggage": "a=b"}
     with mtel.receive(headers, baggage=False):
         assert mtel.inject_headers() == {"traceparent": parent}
+
+
+def test_inject_ignores_malformed_members_when_checking_existing_keys():
+    with mtel.scope(id="local"):
+        for invalid in ("id", "id=%ZZ", "id=bad;=unknown"):
+            merged = mtel.inject_headers({"baggage": invalid})
+            assert merged["baggage"] == f"{invalid},id=local"
+            assert mtel.inject_headers(merged) == merged
+
+
+def test_trace_id_sink_leaves_unlinked_span_summaries_alone():
+    records = []
+    with (
+        mtel.Emitter(sink=TraceIdSink(records.append)) as app,
+        mtel.receive({"traceparent": PARENT}),
+    ):
+        app.event("span", span_name="read", kind="internal")
+        app.event("span")
+    assert [r["context"] for r in records] == [{}, {"trace_id": PARENT[3:35]}]

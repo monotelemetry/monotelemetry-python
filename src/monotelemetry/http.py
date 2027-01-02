@@ -72,14 +72,18 @@ class WSGI:
             for name in ("BAGGAGE", "TRACEPARENT", "TRACESTATE")
             if "HTTP_" + name in environ
         )
-        with _propagation.receive(headers, **self._protocols):
-            response = self.app(environ, start_response)
-            try:
-                for chunk in response:
-                    yield bytes(chunk)
-            finally:
-                if hasattr(response, "close"):
-                    response.close()
+
+        def stream():
+            with _propagation.receive(headers, **self._protocols):
+                response = self.app(environ, start_response)
+                try:
+                    for chunk in response:
+                        yield bytes(chunk)
+                finally:
+                    if hasattr(response, "close"):
+                        response.close()
+
+        return _propagation._iterate(stream())
 
 
 def mount_httpx(

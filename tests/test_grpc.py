@@ -300,3 +300,60 @@ def test_local_interceptor_wins_for_overlapping_calls_in_either_order(local_firs
         ("file.rejected", {"project_id": "local", "worker_id": "A", "file_id": "F1"}),
         ("file.uploaded", {"project_id": "local", "worker_id": "C"}),
     ]
+
+
+def test_streams_restore_the_caller_between_messages_and_on_close():
+    class Details(grpc.HandlerCallDetails):
+        invocation_metadata = (("baggage", "id=stream"),)
+
+    closed = []
+
+    def stream(request, context):
+        with mtel.scope(chunk="1"):
+            try:
+                yield mtel.context()
+            finally:
+                closed.append(mtel.context())
+
+    handler = ServerInterceptor().intercept_service(
+        lambda _: grpc.unary_stream_rpc_method_handler(stream), Details()
+    )
+    expected = {"id": "stream", "chunk": "1"}
+    response = handler.unary_stream(None, None)
+    assert next(response) == expected
+    assert mtel.context() == {}
+    response.close()
+
+    async def run():
+        async def messages(request, context):
+            with mtel.scope(chunk="1"):
+                try:
+                    yield mtel.context()
+                finally:
+                    closed.append(mtel.context())
+
+        async def select(_):
+            return grpc.unary_stream_rpc_method_handler(messages)
+
+        handler = await AsyncServerInterceptor().intercept_service(select, Details())
+        response = handler.unary_stream(None, None)
+        assert await anext(response) == expected
+        assert mtel.context() == {}
+        await asyncio.create_task(response.aclose())
+        assert mtel.context() == {}
+
+    asyncio.run(run())
+    assert closed == [expected, expected]
+    assert mtel.context() == {}
+
+
+def test_disabled_trace_context_keeps_the_parent_bound_at_handler_entry():
+    class Details(grpc.HandlerCallDetails):
+        invocation_metadata = (("baggage", "id=stream"),)
+
+    handler = ServerInterceptor(trace_context=False).intercept_service(
+        lambda _: grpc.unary_unary_rpc_method_handler(lambda *_: mtel.inject_headers()), Details()
+    )
+    parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    with mtel.receive({"traceparent": parent}):
+        assert handler.unary_unary(None, None) == {"baggage": "id=stream", "traceparent": parent}

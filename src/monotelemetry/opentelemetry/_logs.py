@@ -18,7 +18,8 @@ from opentelemetry.trace import (
 from opentelemetry.util.types import AnyValue
 
 from .._core import Event, _warn
-from ._context import _span_record, _trace
+from ..tracecontext import _span_record
+from ._context import _trace
 
 if find_spec("opentelemetry.logs") is not None:
     from opentelemetry.logs import LogRecord, SeverityNumber

@@ -1,4 +1,5 @@
 from .._core import Event, Sink, _delivering, _emit, _Wrapper, context
+from ..tracecontext import _span_record
 
 try:
     from opentelemetry import context as otel_context
@@ -37,20 +38,11 @@ def _capture(emitter, name, body, source, timestamp_ns, *, span):
     _emit(emitter, name, body, source, timestamp_ns, fields=fields)
 
 
-def _span_record(event: Event) -> bool:
-    body = event["body"]
-    return (
-        event["name"] == "span"
-        and isinstance(body.get("span_name"), str)
-        and isinstance(body.get("kind"), str)
-    )
-
-
 def _trace(event: Event, is_span: bool) -> tuple[int, int, int] | None:
     fields = event["context"]
     trace_id = fields.get("trace_id")
     span_id = fields.get("span_id")
-    active = _current_span() if not is_span and _delivering.get() else None
+    active = None if is_span else _current_span()
     if "trace_id" not in fields and "span_id" not in fields:
         if active and active.is_valid:
             return active.trace_id, active.span_id, active.trace_flags

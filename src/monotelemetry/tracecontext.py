@@ -31,8 +31,17 @@ def _valid_state(state: str) -> bool:
     return bool(seen)
 
 
+def _span_record(event: Event) -> bool:
+    body = event["body"]
+    return (
+        event["name"] == "span"
+        and isinstance(body.get("span_name"), str)
+        and isinstance(body.get("kind"), str)
+    )
+
+
 class TraceIdSink(_Wrapper):
-    """Copy the incoming W3C trace ID when both trace_id and span_id are absent.
+    """Copy the incoming W3C trace ID to ordinary events missing both trace_id and span_id.
 
     >>> import monotelemetry as mtel
     >>> from monotelemetry.tracecontext import TraceIdSink
@@ -48,7 +57,12 @@ class TraceIdSink(_Wrapper):
     def _deliver(self, sink: Sink, event: Event) -> None:
         remote = _REMOTE.get()
         fields = event["context"]
-        if remote and "trace_id" not in fields and "span_id" not in fields:
+        if (
+            remote
+            and "trace_id" not in fields
+            and "span_id" not in fields
+            and not _span_record(event)
+        ):
             event = {**event, "context": {**fields, "trace_id": remote[0][3:35]}}
         sink(event)
 
