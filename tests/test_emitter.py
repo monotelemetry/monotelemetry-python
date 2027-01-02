@@ -535,6 +535,29 @@ def test_only_wrapped_sinks_follow_unsampled_spans_without_changing_baggage():
     ]
 
 
+@pytest.mark.parametrize("multi", [False, True])
+def test_map_isolates_the_caller_and_later_events(multi):
+    rows = []
+    labels = {"role": "uploader"}
+
+    def redact(event):
+        if event["name"] == "first":
+            del event["source"]["labels"]["role"]
+            del event["body"]["labels"]["role"]
+        return event
+
+    sink = mtel.MapSink(rows.append, redact)
+    if multi:
+        sink = mtel.MultiSink(sink, lambda event: None)
+    with mtel.Emitter(labels=labels, sink=sink) as app:
+        app.event("first", labels=labels)
+        app.event("second", labels=labels)
+    assert labels == {"role": "uploader"}
+    for group in ("body", "source"):
+        assert rows[0][group]["labels"] == {}
+        assert rows[1][group]["labels"] == labels
+
+
 def test_map_selects_by_transformed_name_and_drains_the_wrapped_sink():
     calls = []
 

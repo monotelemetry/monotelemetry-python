@@ -241,7 +241,11 @@ class _Wrapper:
 
 
 class MapSink(_Wrapper):
-    """Transform a record before the wrapped sink selects it by name."""
+    """Transform a deep copy of each event before the wrapped sink selects it by name.
+
+    The transform can edit nested JSON values without changing the caller's data,
+    other destinations or later events.
+    """
 
     def __init__(self, sink: Sink, transform: Callable[[Event], Event]):
         """Apply transform once before forwarding each event.
@@ -270,7 +274,7 @@ class MapSink(_Wrapper):
         return self._map
 
     def _map(self, event: Event) -> None:
-        mapped = self._transform(event)
+        mapped = self._transform(deepcopy(event))
         target = _select(self._sink, mapped["name"])
         if target is not None:
             target(mapped)
@@ -424,6 +428,8 @@ class Emitter(AbstractContextManager["Emitter"]):
     def flush(self) -> None:
         """Ask the sinks to finish pending writes and keep recording.
 
+        Database sinks warn after 30 seconds and keep waiting.
+
         >>> import monotelemetry as mtel
         >>> events = []
         >>> with mtel.Emitter(sink=events.append) as app:
@@ -439,6 +445,8 @@ class Emitter(AbstractContextManager["Emitter"]):
 
     def close(self) -> None:
         """Drain outputs and close those not shared by another emitter. Closing the default releases it.
+
+        Database sinks wait for pending writes even if the wait exceeds 30 seconds.
 
         >>> import monotelemetry as mtel
         >>> events = []
@@ -561,8 +569,9 @@ def scope(*names: str, **fields: str) -> AbstractContextManager[None] | Callable
 
     Keyword arguments supply literal values. A decorator can also name parameters
     to bind when the sync or async function runs. A literal wins if both supply
-    the same key. Captured strings, integers and UUIDs become strings. Other parameter values
-    hide the inherited key. Explicit fields must be strings. Empty keys are ignored.
+    the same key. Captured strings, integers and UUIDs become strings. Other values,
+    including None and booleans, hide the outer field for this call so it cannot
+    inherit an unrelated ID. Explicit fields must be strings. Empty keys are ignored.
     Unknown parameter names fail at decoration time. Use a with block for generators.
 
     >>> import monotelemetry as mtel

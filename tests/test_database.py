@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import MagicMock, Mock
 
@@ -114,3 +115,32 @@ def test_repeated_write_failure_reports_once_across_batch_sizes(capfd):
     assert message.count("BigQuerySink batch write failed") == 1
     assert "connection refused" in message and "batch size: 1" in message
     assert "private data" not in message
+
+
+@pytest.mark.parametrize("action", ["flush", "close"])
+def test_emitter_waits_for_writer_after_explicit_flush_deadline(action):
+    started, release = Event(), Event()
+    written = []
+
+    def insert(table, rows, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError
+        written.extend(rows)
+        return []
+
+    client = Mock(spec=Client)
+    client.insert_rows_json.side_effect = insert
+    sink = BigQuerySink(client, "demo.app.events")
+    with mtel.Emitter("uploads", sink=sink) as app, ThreadPoolExecutor() as pool:
+        app.event("file.uploaded")
+        try:
+            sink.flush(timeout_millis=1)
+            assert started.wait(2)
+            future = pool.submit(getattr(app, action))
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.05)
+        finally:
+            release.set()
+        future.result(timeout=2)
+        assert len(written) == 1

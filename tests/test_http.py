@@ -319,6 +319,25 @@ def collect_logs(resources=None):
         yield records, sink
 
 
+def test_otlp_keeps_siblings_of_invalid_attributes(capfd):
+    class Broken:
+        def __str__(self):
+            raise RuntimeError("private value")
+
+    details = {}
+    details["recursive"] = details
+    with collect_logs() as (records, _):
+        mtel.event("saved", ok=True, details=details, label=Broken())
+    assert len(records) == 1
+    attrs = {item.key: item.value for item in records[0].attributes}
+    body = group_fields(attrs, "body")
+    assert body["ok"].bool_value
+    assert body["details"].WhichOneof("value") is None
+    assert body["label"].WhichOneof("value") is None
+    message = capfd.readouterr().err
+    assert "OpenTelemetrySink" in message and "private value" not in message
+
+
 def test_otlp_uses_recorded_ids_before_the_active_span():
     valid = SpanContext(
         trace_id=0x0123456789ABCDEF0123456789ABCDEF,
@@ -1340,19 +1359,21 @@ def test_logging_format_errors_report_once_without_record_details(monkeypatch, c
     assert records[0]["context"] == {"file_id": "F42"}
 
 
-def test_replaying_plain_events_does_not_pick_up_the_exporters_span():
+def test_span_context_sink_captures_ids_before_queueing():
     captured = []
-    with mtel.Emitter("comments", sink=captured.append) as app:
+    original = NonRecordingSpan(SpanContext(123, 17, False, TraceFlags(1)))
+    with mtel.Emitter(sink=otel.SpanContextSink(captured.append)) as app, use_span(original):
         app.event("comment.posted")
 
     unrelated = NonRecordingSpan(SpanContext(321, 71, False, TraceFlags(1)))
     with collect_logs() as (records, sink), use_span(unrelated):
         sink(captured[0])
     assert len(records) == 1
-    assert not records[0].trace_id and not records[0].span_id
+    assert int.from_bytes(records[0].trace_id) == 123
+    assert int.from_bytes(records[0].span_id) == 17
 
 
-def test_replay_respects_edited_and_removed_span_fields():
+def test_export_uses_captured_span_ids_and_preserves_edited_fields():
     events = []
     provider = TracerProvider()
     provider.add_span_processor(SpanEventProcessor())
@@ -1364,16 +1385,17 @@ def test_replay_respects_edited_and_removed_span_fields():
     ):
         span.add_event("read", {"rows": 4})
     assert "trace_flags" not in events[1]["source"]
-    other = SpanContext(123, 17, False, TraceFlags(1))
+    other = SpanContext(span.get_span_context().trace_id, 17, False, TraceFlags(1))
     with collect_logs() as (records, output), use_span(NonRecordingSpan(other)):
         sink = otel.SpanContextSink(output)
         for event in json.loads(json.dumps(events)):
             event["source"]["trace_flags"] = 0
             sink(event)
-            del event["context"]["span_id"]
-            sink(event)
+            if event["name"] == "span":
+                del event["context"]["span_id"]
+                sink(event)
     provider.shutdown()
-    assert len(records) == 4
+    assert len(records) == 3
     for record in records:
         attrs = {item.key: item.value for item in record.attributes}
         assert attrs["source.trace_flags"].int_value == 0
@@ -1407,3 +1429,28 @@ def test_suppressed_instrumentation_keeps_logging_for_other_sinks():
         logger.info("sent")
     assert [event["body"]["message"] for event in local] == ["sending", "sent"]
     assert [record.body.string_value for record in records] == ["sent"]
+
+
+def test_interleaved_wsgi_streams_keep_request_state_until_close():
+    closed = []
+
+    def app(environ, start_response):
+        with mtel.scope(chunk="1"):
+            try:
+                yield mtel.context()["request"].encode()
+                yield mtel.inject_headers()["baggage"].encode()
+            finally:
+                closed.append(mtel.context())
+
+    serve = WSGI(app)
+    first = serve({"HTTP_BAGGAGE": "request=A"}, None)
+    second = serve({"HTTP_BAGGAGE": "request=B"}, None)
+    assert next(first) == b"A"
+    assert mtel.context() == {}
+    assert next(second) == b"B"
+    assert next(first) == b"chunk=1,request=A"
+    first.close()
+    assert next(second) == b"chunk=1,request=B"
+    second.close()
+    assert mtel.inject_headers() == {}
+    assert closed == [{"request": "A", "chunk": "1"}, {"request": "B", "chunk": "1"}]

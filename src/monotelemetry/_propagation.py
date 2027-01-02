@@ -3,7 +3,8 @@
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from typing import cast, overload
+from contextvars import copy_context
+from typing import Literal, cast, overload
 from urllib.parse import quote, unquote
 
 from ._core import _activate, _Bindings, _bindings
@@ -33,16 +34,30 @@ def _properties(parts: list[str]) -> str | None:
 
 
 @contextmanager
-def _bind(bindings: _Bindings, remote: tuple[str, str] | None) -> Iterator[None]:
+def _bind(bindings: _Bindings, remote: tuple[str, str] | None | Literal[False]) -> Iterator[None]:
     local = _bindings()
     metadata = {k: v for k, v in bindings.metadata.items() if k not in local.values}
     metadata.update(local.metadata)
-    token = _REMOTE.set(remote)
+    token = _REMOTE.set(remote) if remote is not False else None
     try:
         with _activate({**bindings.values, **local.values}, metadata):
             yield
     finally:
-        _REMOTE.reset(token)
+        if token is not None:
+            _REMOTE.reset(token)
+
+
+def _iterate(stream):
+    ctx = copy_context()
+    try:
+        while True:
+            try:
+                chunk = ctx.run(next, stream)
+            except StopIteration:
+                return
+            yield chunk
+    finally:
+        ctx.run(stream.close)
 
 
 def _baggage(existing: str) -> str | None:
@@ -51,7 +66,7 @@ def _baggage(existing: str) -> str | None:
     if size >= 8192:
         return None
     members = existing.split(",") if existing else []
-    used = {member.partition("=")[0].strip() for member in members}
+    used = _decode([existing]).values.keys() if existing else set()
     additional = []
     for key in sorted(values.keys() - used):
         value = values[key]
@@ -104,7 +119,7 @@ def _decode(headers: Iterable[str]) -> _Bindings:
 
 def _incoming(
     headers: Iterable[tuple[str, str | bytes]], *, baggage: bool = True, trace_context: bool = True
-) -> tuple[_Bindings, tuple[str, str] | None]:
+) -> tuple[_Bindings, tuple[str, str] | None | Literal[False]]:
     members, parents, states = [], [], []
     for key, value in headers:
         key = key.lower()
@@ -118,13 +133,15 @@ def _incoming(
             parents.append(value.strip(" \t"))
         elif trace_context and key == "tracestate":
             states.append(value)
-    return _decode(members), _parse(parents, states) if trace_context else _REMOTE.get()
+    return _decode(members), _parse(parents, states) if trace_context else False
 
 
 def receive(
     headers: _Headers, *, baggage: bool = True, trace_context: bool = True
 ) -> AbstractContextManager[None]:
     """Bind incoming fields for the block, preserving local values and restoring them on exit.
+
+    With trace forwarding enabled, only a valid version 00 traceparent carries trace state.
 
     >>> import monotelemetry as mtel
     >>> with mtel.receive({"baggage": "file_id=F42"}):

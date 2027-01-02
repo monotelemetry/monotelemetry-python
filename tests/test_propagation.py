@@ -92,14 +92,21 @@ def test_invalid_and_existing_headers():
         assert mtel.inject_headers([("Traceparent", "existing")]) == [("Traceparent", "existing")]
 
 
-def test_future_trace_version_and_vendor_state():
-    future = "01-" + PARENT[3:] + "-extension"
+def test_unsupported_version_clears_inherited_trace():
+    future = "01" + PARENT[2:]
+    with mtel.receive({"traceparent": PARENT, "tracestate": "a=outer"}):
+        for raw in (future, future + "-extension", "ff" + PARENT[2:]):
+            with mtel.receive({"traceparent": raw, "tracestate": "a=inner"}):
+                assert mtel.inject_headers() == {}
+
+
+def test_trace_relay_preserves_valid_state():
     state = "a=one, ,1@vendor=two"
-    with mtel.receive([("traceparent", future), ("tracestate", state)]):
-        assert mtel.inject_headers() == {"traceparent": future, "tracestate": state}
+    with mtel.receive([("traceparent", PARENT), ("tracestate", state)]):
+        assert mtel.inject_headers() == {"traceparent": PARENT, "tracestate": state}
     for invalid in ["a =one", "a=one,a=two", "a=one\n"]:
-        with mtel.receive([("traceparent", future), ("tracestate", invalid)]):
-            assert mtel.inject_headers() == {"traceparent": future}
+        with mtel.receive([("traceparent", PARENT), ("tracestate", invalid)]):
+            assert mtel.inject_headers() == {"traceparent": PARENT}
 
 
 def test_injection_requires_room_for_all_missing_members():
@@ -318,3 +325,22 @@ def test_protocol_options_preserve_existing_headers_and_local_context():
         assert mtel.inject_headers() == {"baggage": "a=b"}
     with mtel.receive(headers, baggage=False):
         assert mtel.inject_headers() == {"traceparent": parent}
+
+
+def test_inject_ignores_malformed_members_when_checking_existing_keys():
+    with mtel.scope(id="local"):
+        for invalid in ("id", "id=%ZZ", "id=bad;=unknown"):
+            merged = mtel.inject_headers({"baggage": invalid})
+            assert merged["baggage"] == f"{invalid},id=local"
+            assert mtel.inject_headers(merged) == merged
+
+
+def test_trace_id_sink_leaves_unlinked_span_summaries_alone():
+    records = []
+    with (
+        mtel.Emitter(sink=TraceIdSink(records.append)) as app,
+        mtel.receive({"traceparent": PARENT}),
+    ):
+        app.event("span", span_name="read", kind="internal")
+        app.event("span")
+    assert [r["context"] for r in records] == [{}, {"trace_id": PARENT[3:35]}]

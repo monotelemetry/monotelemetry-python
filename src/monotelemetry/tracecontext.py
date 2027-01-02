@@ -7,7 +7,7 @@ from ._core import Event, Sink, _Wrapper
 
 __all__ = ["TraceIdSink"]
 
-_PARENT = re.compile(r"[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(?:-[!-~]+)?")
+_PARENT = re.compile(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}")
 _STATE_KEY = re.compile(
     r"[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13}"
 )
@@ -31,8 +31,17 @@ def _valid_state(state: str) -> bool:
     return bool(seen)
 
 
+def _span_record(event: Event) -> bool:
+    body = event["body"]
+    return (
+        event["name"] == "span"
+        and isinstance(body.get("span_name"), str)
+        and isinstance(body.get("kind"), str)
+    )
+
+
 class TraceIdSink(_Wrapper):
-    """Copy the incoming W3C trace ID when both trace_id and span_id are absent.
+    """Copy the incoming W3C trace ID to ordinary events missing both trace_id and span_id.
 
     >>> import monotelemetry as mtel
     >>> from monotelemetry.tracecontext import TraceIdSink
@@ -48,7 +57,12 @@ class TraceIdSink(_Wrapper):
     def _deliver(self, sink: Sink, event: Event) -> None:
         remote = _REMOTE.get()
         fields = event["context"]
-        if remote and "trace_id" not in fields and "span_id" not in fields:
+        if (
+            remote
+            and "trace_id" not in fields
+            and "span_id" not in fields
+            and not _span_record(event)
+        ):
             event = {**event, "context": {**fields, "trace_id": remote[0][3:35]}}
         sink(event)
 
@@ -57,15 +71,7 @@ def _parse(parents: list[str], states: list[str]) -> tuple[str, str] | None:
     if len(parents) != 1:
         return None
     parent = parents[0]
-    if (
-        len(parent) > 512
-        or "," in parent
-        or not _PARENT.fullmatch(parent)
-        or parent.startswith("ff")
-        or (parent.startswith("00") and len(parent) != 55)
-        or parent[3:35] == "0" * 32
-        or parent[36:52] == "0" * 16
-    ):
+    if not _PARENT.fullmatch(parent) or parent[3:35] == "0" * 32 or parent[36:52] == "0" * 16:
         return None
     state = ",".join(states)
     return (parent, state if _valid_state(state) else "")

@@ -5,7 +5,8 @@ from importlib.resources import files
 from threading import Event
 
 import httpx
-from pyscopedb import Client
+import pytest
+from pyscopedb import APIError, Client
 
 import monotelemetry as mtel
 from monotelemetry.scopedb import ScopeDBSink
@@ -94,7 +95,7 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(capfd, 
 
 
 def test_scopedb_slow_server_and_bounded_queue(capfd, caplog):
-    for capacity in (3, 2048):
+    for capacity in (1, 3, 2048):
         exercise_bounded_queue(capacity)
     message = capfd.readouterr().err
     assert message.count("timed out waiting for pending writes") == 1
@@ -126,7 +127,62 @@ def exercise_bounded_queue(capacity):
             finally:
                 release.set()
             app.flush()
-            assert received == list(range(capacity + 1))
+            assert received == list(range(capacity))
             mtel.event("recovered", index=capacity + 2)
             app.flush()
             assert received[-1] == capacity + 2
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_scopedb_creates_only_missing_tables(race):
+    requests = []
+    current = None
+
+    def catalog(request):
+        nonlocal current
+        assert request.url.path == "/v1/catalog/databases/db/schemas/app/tables/custom"
+        requests.append(request.method)
+        if request.method == "GET":
+            if current is not None:
+                return httpx.Response(200, json=current, headers={"etag": '"8"'})
+            error = {"code": "not_found", "message": "absent"}
+            return httpx.Response(404, json={"error": error})
+        assert request.method == "PUT"
+        definition = json.loads(request.content)
+        assert definition["name"] == "custom"
+        assert definition["comment"] == "One row per MonoTelemetry event"
+        assert definition["columns"][2]["indexes"] == [{"type": "search"}]
+        change = {"before": None, "after": definition, "destructive": False}
+        if request.url.params.get("dry_run") == "true":
+            return httpx.Response(200, json=change, headers={"etag": '"7"'})
+        assert request.headers["if-match"] == '"7"'
+        if race:
+            current = {"name": "custom", "comment": "someone else's table"}
+            error = {"code": "precondition_failed", "message": "changed"}
+            return httpx.Response(412, json={"error": error})
+        current = definition
+        return httpx.Response(200, json=change, headers={"etag": '"8"'})
+
+    with scopedb(catalog) as client:
+        for _ in range(2):
+            ScopeDBSink(client, "db.app.custom", auto_create_table=True).close()
+    assert requests == ["GET", "PUT", "PUT", "GET"] + (["GET"] if race else [])
+
+
+def test_scopedb_does_not_replay_uncertain_table_creation():
+    requests = []
+
+    def catalog(request):
+        requests.append(request.method)
+        if request.method == "GET":
+            error = {"code": "not_found", "message": "absent"}
+            return httpx.Response(404, json={"error": error})
+        if request.url.params.get("dry_run") == "true":
+            plan = {"before": None, "after": json.loads(request.content), "destructive": False}
+            return httpx.Response(200, json=plan, headers={"etag": '"7"'})
+        return httpx.Response(412, json={"error": {"code": "precondition_failed"}})
+
+    with scopedb(catalog) as client, pytest.raises(APIError) as caught:
+        ScopeDBSink(client, auto_create_table=True)
+    assert caught.value.outcome == "unknown"
+    assert requests == ["GET", "PUT", "PUT"]

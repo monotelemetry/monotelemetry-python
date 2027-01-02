@@ -1,10 +1,11 @@
-"""Write event batches to BigQuery. Create the table before recording."""
+"""Write event batches to BigQuery."""
 
 import json
 import re
 
+from google.api_core.exceptions import Conflict
 from google.api_core.retry import Retry
-from google.cloud.bigquery import Client
+from google.cloud.bigquery import Client, SchemaField, Table, TimePartitioning
 
 from ._core import _warn
 from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink
@@ -20,10 +21,15 @@ class BigQuerySink(BatchSink):
         client: Client,
         table: str,
         *,
+        auto_create_table: bool = False,
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
         """Use a BigQuery client and project.dataset.table name. Queue limits must be positive.
+
+        Set auto_create_table=True to create a missing table at setup. Existing
+        tables keep their definitions. With the default False, a missing table
+        can cause the first write to fail.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.bigquery import BigQuerySink
@@ -36,7 +42,33 @@ class BigQuerySink(BatchSink):
             raise ValueError("Expected project.dataset.table")
         self._client = client
         self._table = table
-        super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
+
+        def create_table():
+            target = Table(
+                table,
+                schema=[
+                    SchemaField("time", "TIMESTAMP", mode="REQUIRED"),
+                    SchemaField("name", "STRING", mode="REQUIRED"),
+                    *(
+                        SchemaField(field, "JSON", mode="REQUIRED")
+                        for field in ("body", "source", "context")
+                    ),
+                ],
+            )
+            target.description = "One row per MonoTelemetry event"
+            target.time_partitioning = TimePartitioning(field="time")
+            target.clustering_fields = ["name"]
+            try:
+                client.create_table(target, retry=_NO_RETRY, timeout=15)
+            except Conflict:
+                pass
+
+        super().__init__(
+            auto_create_table=auto_create_table,
+            create_table=create_table,
+            max_queue_size=max_queue_size,
+            max_buffered_bytes=max_buffered_bytes,
+        )
 
     def _write(self, rows: list[str]) -> None:
         batch = []

@@ -1,5 +1,6 @@
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
@@ -173,7 +174,10 @@ def test_invalid_events_report_a_reason_without_body_data(capfd, caplog):
         assert not caplog.records
         app.event("comment.posted", value=1, score=float("nan"))
         app.close()
-        assert db.execute("SELECT body FROM events").fetchall() == [({"value": 1, "score": None},)]
+        assert db.execute("SELECT body FROM events ORDER BY time").fetchall() == [
+            ({"value": None, "text": "private data"},),
+            ({"value": 1, "score": None},),
+        ]
 
 
 def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks(capfd):
@@ -242,3 +246,40 @@ def test_shared_database_sink_stays_open_for_the_last_emitter(close_default_firs
         sink(COMMENT)
         sink.flush()
         assert db.execute("SELECT count(*) FROM events").fetchone() == (3,)
+
+
+def test_auto_create_preserves_existing_table():
+    with duckdb.connect() as db:
+        db.execute("CREATE SCHEMA logs")
+        with pytest.raises(TypeError, match="auto_create_table"):
+            DuckDBSink(db, "logs.custom", auto_create_table="false")
+        for name in ("first", "second"):
+            with mtel.Emitter(
+                "test", sink=DuckDBSink(db, "logs.custom", auto_create_table=True)
+            ) as app:
+                app.event(name)
+            comment = db.execute(
+                "SELECT comment FROM duckdb_tables() WHERE schema_name='logs' AND table_name='custom'"
+            ).fetchone()
+            expected = "One row per MonoTelemetry event" if name == "first" else "custom"
+            assert comment == (expected,)
+            db.execute("COMMENT ON TABLE logs.custom IS 'custom'")
+        assert db.execute("SELECT name FROM logs.custom ORDER BY name").fetchall() == [
+            ("first",),
+            ("second",),
+        ]
+
+
+def test_concurrent_table_creation():
+    with duckdb.connect() as db:
+
+        def open_sink():
+            with db.cursor() as conn:
+                DuckDBSink(conn, auto_create_table=True).close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(open_sink)
+            second = pool.submit(open_sink)
+            first.result()
+            second.result()
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)

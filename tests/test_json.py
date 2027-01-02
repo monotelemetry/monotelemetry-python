@@ -87,23 +87,45 @@ def test_json_sink_isolates_failures_and_recovers(capfd):
             app.event("file.uploaded", label="private value")
         app.event("file.indexed")
     assert len(records) == 5
-    assert json.loads(output.getvalue())["name"] == "file.indexed"
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [row["body"] for row in rows] == [{"details": None}, {"label": "private value"}, {}]
+    assert rows[-1]["name"] == "file.indexed"
     stderr = capfd.readouterr().err
     assert stderr.count("JSONSink write failed") == 1
     assert stderr.count("JSON encoding failed") == 1
     assert "private" not in stderr
 
 
-def test_json_sink_rejects_cycles_but_allows_repeated_objects(capfd):
+def test_json_sink_nulls_cyclic_fields_but_allows_repeated_objects(capfd):
     output = StringIO()
     cycle = []
     cycle.append(cycle)
     shared = {"page": 1}
-    with mtel.Emitter(sink=mtel.JSONSink(output)) as app:
-        app.event("invalid", details=cycle)
+    with mtel.Emitter("files", sink=mtel.JSONSink(output), invalid=cycle) as app:
+        app.event("invalid", details=cycle, ok=True)
         app.event("file.indexed", details=[shared, shared])
     assert "JSON encoding failed (ValueError)" in capfd.readouterr().err
-    assert json.loads(output.getvalue())["body"]["details"] == [shared, shared]
+    first, second = map(json.loads, output.getvalue().splitlines())
+    assert first["body"] == {"details": None, "ok": True}
+    assert first["source"]["invalid"] is None
+    assert first["source"]["service"] == "files"
+    assert second["body"]["details"] == [shared, shared]
+
+
+def test_broken_string_conversion_is_limited_to_one_field(capfd):
+    class Broken:
+        def __str__(self):
+            raise RuntimeError("private value")
+
+    output = StringIO()
+    with mtel.Emitter(
+        sink=mtel.MultiSink(mtel.TerminalSink(color=False), mtel.JSONSink(output))
+    ) as app:
+        app.event("saved", label=Broken(), ok=True)
+    assert json.loads(output.getvalue())["body"] == {"label": None, "ok": True}
+    message = capfd.readouterr().err
+    assert "saved label=null ok=true" in message
+    assert "private value" not in message
 
 
 def test_nonfinite_numbers_do_not_repeat_field_conversion():

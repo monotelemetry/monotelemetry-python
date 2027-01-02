@@ -12,10 +12,10 @@ from monotelemetry.postgres import PostgresSink
 def test_postgres_batch(capfd):
     if not (dsn := os.getenv("MTEL_POSTGRES_URL")):
         pytest.skip("MTEL_POSTGRES_URL is unset")
-    ddl = files(mtel).joinpath("schemas/postgres/schema.sql").read_bytes()
     with psycopg.connect(dsn, autocommit=True) as db:
-        db.execute(ddl.replace(b"CREATE TABLE", b"CREATE TEMP TABLE"))
-        with mtel.Emitter("comments", sink=PostgresSink(db, "pg_temp.events")) as emitter:
+        with mtel.Emitter(
+            "comments", sink=PostgresSink(db, "pg_temp.events", auto_create_table=True)
+        ) as emitter:
             with mtel.scope(user_id="U7"):
                 emitter.event("comment.posted", data=["中文", None, True, 42])
             emitter.flush()
@@ -30,7 +30,9 @@ def test_postgres_batch(capfd):
             "comments",
             {"user_id": "U7"},
         )
-        with mtel.Emitter("index", sink=PostgresSink(db, "pg_temp.events")) as emitter:
+        with mtel.Emitter(
+            "index", sink=PostgresSink(db, "pg_temp.events", auto_create_table=True)
+        ) as emitter:
             emitter.event("index.started")
             emitter.event("index.raw", files=["a\0b"])
             emitter.event("index.finished", text=r"\u0000")
@@ -61,3 +63,16 @@ def test_postgres_returns_connection_after_each_batch():
             with pool.connection() as db:
                 row = db.execute("SELECT name, context->>'file_id' FROM events").fetchone()
                 assert row == ("file.saved", "F42")
+
+
+def test_existing_postgres_table_keeps_comment_and_indexes():
+    if not (dsn := os.getenv("MTEL_POSTGRES_URL")):
+        pytest.skip("MTEL_POSTGRES_URL is unset")
+    with psycopg.connect(dsn) as db:
+        PostgresSink(db, "pg_temp.events", auto_create_table=True).close()
+        db.execute("COMMENT ON TABLE pg_temp.events IS 'ours'")
+        PostgresSink(db, "pg_temp.events", auto_create_table=True).close()
+        assert db.execute(
+            "SELECT obj_description('pg_temp.events'::regclass, 'pg_class'), count(*) "
+            "FROM pg_index WHERE indrelid = 'pg_temp.events'::regclass"
+        ).fetchone() == ("ours", 2)

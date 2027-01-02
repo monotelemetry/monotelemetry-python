@@ -1,12 +1,14 @@
 """Install interceptors on trusted gRPC servers and channels."""
 
+import asyncio
 import inspect
+from contextlib import aclosing
 from contextvars import copy_context
 from functools import partial, wraps
 
 import grpc
 
-from ._propagation import _bind, _header_updates, _incoming
+from ._propagation import _bind, _header_updates, _incoming, _iterate
 
 
 class _CallContext:
@@ -34,8 +36,10 @@ class _Protocols:
     def __init__(self, *, baggage: bool = True, trace_context: bool = True):
         """Choose which headers to handle. Both protocols default to enabled.
 
-        >>> from monotelemetry.grpc import ServerInterceptor
+        >>> from monotelemetry.grpc import AsyncServerInterceptor, ClientInterceptor, ServerInterceptor
         >>> server = ServerInterceptor(trace_context=False)
+        >>> async_server = AsyncServerInterceptor(trace_context=False)
+        >>> client = ClientInterceptor(trace_context=False)
         """
         self._options = {"baggage": baggage, "trace_context": trace_context}
 
@@ -55,9 +59,24 @@ class _Server(_Protocols):
 
             @wraps(call)
             async def async_stream(request, context, *args, **kwargs):
-                with _bind(*scope):
-                    async for item in call(request, _AsyncContext(context), *args, **kwargs):
+                async def response():
+                    with _bind(*scope):
+                        stream = call(request, _AsyncContext(context), *args, **kwargs)
+                        async with aclosing(stream):
+                            async for item in stream:
+                                yield item
+
+                ctx = copy_context()
+                stream = response()
+                try:
+                    while True:
+                        try:
+                            item = await asyncio.create_task(anext(stream), context=ctx)
+                        except StopAsyncIteration:
+                            return
                         yield item
+                finally:
+                    await asyncio.create_task(stream.aclose(), context=ctx)
 
             return factory(async_stream, *codecs)
 
@@ -74,8 +93,11 @@ class _Server(_Protocols):
 
             @wraps(call)
             def stream(request, context, *args, **kwargs):
-                with _bind(*scope):
-                    yield from call(request, _SyncContext(context), *args, **kwargs)
+                def response():
+                    with _bind(*scope):
+                        yield from call(request, _SyncContext(context), *args, **kwargs)
+
+                yield from _iterate(response())
 
             return factory(stream, *codecs)
 
