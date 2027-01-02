@@ -1,4 +1,4 @@
-"""Write event batches to Snowflake. Create the table before recording."""
+"""Write event batches to Snowflake."""
 
 from snowflake.connector import SnowflakeConnection
 
@@ -7,6 +7,7 @@ from ._database import (
     DEFAULT_QUEUE_SIZE,
     BatchSink,
     json_array,
+    schema_sql,
     validate_table,
 )
 
@@ -26,10 +27,13 @@ class SnowflakeSink(BatchSink):
         connection: SnowflakeConnection,
         table: str = "events",
         *,
+        auto_create_table: bool = False,
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
         """Use a Snowflake connector connection and table name. Queue limits must be positive.
+
+        Set auto_create_table=True to create a missing table during setup.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.snowflake import SnowflakeSink
@@ -40,7 +44,22 @@ class SnowflakeSink(BatchSink):
         """
         self._connection = connection
         self._table = validate_table(table)
-        super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
+
+        def create_table():
+            ddl = schema_sql("snowflake", "IDENTIFIER(?)")
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1),
+                    (table,),
+                    _force_qmark_paramstyle=True,
+                )
+
+        super().__init__(
+            auto_create_table=auto_create_table,
+            create_table=create_table,
+            max_queue_size=max_queue_size,
+            max_buffered_bytes=max_buffered_bytes,
+        )
 
     def _write(self, rows: list[str]) -> None:
         with self._connection.cursor() as cursor:

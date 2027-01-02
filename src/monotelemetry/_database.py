@@ -1,6 +1,8 @@
 import atexit
 import re
 from collections import deque
+from collections.abc import Callable
+from importlib.resources import files
 from threading import Condition, Thread
 
 from ._core import Event, _delivering, _Isolate, _warn
@@ -18,6 +20,11 @@ def validate_table(table: str, max_parts: int = 3) -> str:
     return table
 
 
+def schema_sql(database: str, target: str) -> str:
+    path = files("monotelemetry").joinpath(f"schemas/{database}/schema.sql")
+    return path.read_text(encoding="utf-8").replace("events", target)
+
+
 def json_array(rows: list[str]) -> str:
     return "[" + ",".join(rows) + "]"
 
@@ -26,6 +33,8 @@ class BatchSink:
     def __init__(
         self,
         *,
+        auto_create_table: bool,
+        create_table: Callable[[], None],
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
@@ -33,6 +42,14 @@ class BatchSink:
             raise ValueError("max_queue_size must be positive")
         if type(max_buffered_bytes) is not int or max_buffered_bytes < 1:
             raise ValueError("max_buffered_bytes must be positive")
+        if type(auto_create_table) is not bool:
+            raise TypeError("auto_create_table must be a boolean")
+        if auto_create_table:
+            token = _delivering.set(True)
+            try:
+                create_table()
+            finally:
+                _delivering.reset(token)
         self._max_buffered_bytes = max_buffered_bytes
         self._condition = Condition()
         self._pending: deque[str] = deque(maxlen=max_queue_size)

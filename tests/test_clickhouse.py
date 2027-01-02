@@ -1,6 +1,5 @@
 import json
 import os
-from importlib.resources import files
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -21,9 +20,9 @@ def client():
         yield client
 
 
-def test_clickhouse_events(client):
-    schema = files(mtel).joinpath("schemas/clickhouse/schema.sql").read_text(encoding="utf-8")
-    client.command(schema.replace("CREATE TABLE", "CREATE TEMPORARY TABLE"))
+def test_clickhouse_events(client, request):
+    table = f"events_{uuid4().hex}"
+    request.addfinalizer(lambda: client.command(f"DROP TABLE IF EXISTS {table} SYNC"))
     comment = mtel.Event(
         time="2026-05-14T09:14:08.120123456Z",
         name="comment.posted",
@@ -41,16 +40,16 @@ def test_clickhouse_events(client):
             "details": [True, None, {"text": "a'b\n雪", "at": "2026-05-14T09:14:08.120123456Z"}],
         },
     )
-    sink = ClickHouseSink(client)
+    sink = ClickHouseSink(client, table, auto_create_table=True)
     with mtel.init(
         "notifications", service_version="2.4.1", process_id=7, node={"primary": True}, sink=sink
     ):
         sink(comment)
         with mtel.scope(**comment["context"]):
             mtel.event("notification.sent", recipient_id="U2")
-    time_ns, fields, payload, mentions = client.query("""
+    time_ns, fields, payload, mentions = client.query(f"""
         SELECT toUnixTimestamp64Nano(time), context, toJSONString(body), body.mentions.:Int64
-        FROM events
+        FROM {table}
         WHERE name = 'comment.posted' AND context['user_id'] = 'U7'
         SETTINGS json_type_escape_dots_in_keys = 1, output_format_json_quote_64bit_integers = 0
     """).first_row
@@ -60,10 +59,10 @@ def test_clickhouse_events(client):
         k: v for k, v in comment["body"].items() if k not in ("empty", "not_set")
     }
     assert mentions == 2
-    assert client.query("""
+    assert client.query(f"""
         SELECT name, body.recipient_id.:String, body.reason.:String, source.service_version.:String,
                source.process_id.:Int64, source.node.primary.:Bool
-        FROM events
+        FROM {table}
         WHERE context['comment_id'] = 'C9' AND source.service.:String = 'notifications'
     """).result_rows == [("notification.sent", "U2", None, "2.4.1", 7, True)]
 

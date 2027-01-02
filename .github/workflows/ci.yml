@@ -94,9 +94,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: uv sync --all-extras
-      - name: Apply the BigQuery schema
-        run: |
-          jq -Rs '{query: ., useLegacySql: false, defaultDataset: {projectId: "mtel-local", datasetId: "telemetry"}}' src/monotelemetry/schemas/bigquery/schema.sql |
-            curl --retry 5 --retry-connrefused --fail-with-body --silent --show-error --json @- "$MTEL_BIGQUERY_EMULATOR/bigquery/v2/projects/mtel-local/queries" |
-            jq -e '.jobComplete and (.errors == null)'
       - run: uv run --no-sync pytest -q tests/test_{bigquery,clickhouse,postgres}.py

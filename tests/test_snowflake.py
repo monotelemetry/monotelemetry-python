@@ -89,13 +89,16 @@ def test_snowflake_events(warehouse):
         source={"service": "comments", "service_version": "2.4.1"},
         context={"user_id": "U7", "comment_id": "C9"},
     )
-    sink = SnowflakeSink(connection)
+    sink = SnowflakeSink(connection, auto_create_table=True)
     with mtel.init("notifications", sink=sink):
         sink(event)
         with mtel.scope(comment_id="C9"):
             mtel.event("notification.sent", recipient_id="U2")
     assert not connection.is_closed()
-    [query] = queries
+    [create, query] = queries
+    assert create["sqlText"].startswith("CREATE TABLE IF NOT EXISTS IDENTIFIER(?)")
+    assert "One row per MonoTelemetry event" in create["sqlText"]
+    assert create["bindings"]["1"]["value"] == "events"
     sql = " ".join(query["sqlText"].split())
     assert sql.startswith("INSERT INTO IDENTIFIER(?) (time, name, body, source, context)")
     assert """TO_TIMESTAMP_NTZ(value:time::STRING, 'YYYY-MM-DD"T"HH24:MI:SS.FF9"Z"')""" in sql

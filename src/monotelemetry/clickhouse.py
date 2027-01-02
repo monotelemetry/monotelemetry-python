@@ -1,8 +1,14 @@
-"""Write event batches to ClickHouse. Create the table before recording."""
+"""Write event batches to ClickHouse."""
 
 from clickhouse_connect.driver.client import Client
 
-from ._database import DEFAULT_BUFFER_BYTES, DEFAULT_QUEUE_SIZE, BatchSink, validate_table
+from ._database import (
+    DEFAULT_BUFFER_BYTES,
+    DEFAULT_QUEUE_SIZE,
+    BatchSink,
+    schema_sql,
+    validate_table,
+)
 
 
 class ClickHouseSink(BatchSink):
@@ -13,10 +19,13 @@ class ClickHouseSink(BatchSink):
         client: Client,
         table: str = "events",
         *,
+        auto_create_table: bool = False,
         max_queue_size: int = DEFAULT_QUEUE_SIZE,
         max_buffered_bytes: int = DEFAULT_BUFFER_BYTES,
     ):
         """Use a clickhouse-connect client and table name. Queue limits must be positive.
+
+        Set auto_create_table=True to create a missing table during setup.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.clickhouse import ClickHouseSink
@@ -28,7 +37,17 @@ class ClickHouseSink(BatchSink):
         self._client = client
         table = validate_table(table, max_parts=2)
         self._table = ".".join(f"`{part}`" for part in table.split("."))
-        super().__init__(max_queue_size=max_queue_size, max_buffered_bytes=max_buffered_bytes)
+
+        def create_table():
+            ddl = schema_sql("clickhouse", self._table)
+            client.command(ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
+
+        super().__init__(
+            auto_create_table=auto_create_table,
+            create_table=create_table,
+            max_queue_size=max_queue_size,
+            max_buffered_bytes=max_buffered_bytes,
+        )
 
     def _write(self, rows: list[str]) -> None:
         self._client.raw_insert(

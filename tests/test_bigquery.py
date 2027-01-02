@@ -42,14 +42,21 @@ def test_emulator():
         credentials=AnonymousCredentials(),
         client_options={"api_endpoint": endpoint},
     ) as db:
+        table = f"mtel-local.telemetry.events_{key}"
+        BigQuerySink(db, table, auto_create_table=True).close()
+        metadata = db.get_table(table)
+        assert metadata.description == "One row per MonoTelemetry event"
+        metadata.description = "custom"
+        db.update_table(metadata, ["description"])
         with (
-            mtel.Emitter("python", sink=BigQuerySink(db, "mtel-local.telemetry.events")) as emitter,
+            mtel.Emitter("python", sink=BigQuerySink(db, table, auto_create_table=True)) as emitter,
             mtel.scope(request_id=key),
         ):
             emitter.event("comment.posted", data=["中文", True, 42])
+        assert db.get_table(table).description == "custom"
         sql = f"""
             SELECT time, name, JSON_VALUE(source, '$.service'), JSON_QUERY(body, '$.data')
-            FROM telemetry.events WHERE JSON_VALUE(context, '$.request_id') = '{key}'
+            FROM `{table}` WHERE JSON_VALUE(context, '$.request_id') = '{key}'
         """
         (row,) = db.query(sql, timeout=5).result(timeout=5)
         assert row[0].timestamp() > 0
