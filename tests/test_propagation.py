@@ -92,14 +92,21 @@ def test_invalid_and_existing_headers():
         assert mtel.inject_headers([("Traceparent", "existing")]) == [("Traceparent", "existing")]
 
 
-def test_future_trace_version_and_vendor_state():
-    future = "01-" + PARENT[3:] + "-extension"
+def test_unsupported_version_clears_inherited_trace():
+    future = "01" + PARENT[2:]
+    with mtel.receive({"traceparent": PARENT, "tracestate": "a=outer"}):
+        for raw in (future, future + "-extension", "ff" + PARENT[2:]):
+            with mtel.receive({"traceparent": raw, "tracestate": "a=inner"}):
+                assert mtel.inject_headers() == {}
+
+
+def test_trace_relay_preserves_valid_state():
     state = "a=one, ,1@vendor=two"
-    with mtel.receive([("traceparent", future), ("tracestate", state)]):
-        assert mtel.inject_headers() == {"traceparent": future, "tracestate": state}
+    with mtel.receive([("traceparent", PARENT), ("tracestate", state)]):
+        assert mtel.inject_headers() == {"traceparent": PARENT, "tracestate": state}
     for invalid in ["a =one", "a=one,a=two", "a=one\n"]:
-        with mtel.receive([("traceparent", future), ("tracestate", invalid)]):
-            assert mtel.inject_headers() == {"traceparent": future}
+        with mtel.receive([("traceparent", PARENT), ("tracestate", invalid)]):
+            assert mtel.inject_headers() == {"traceparent": PARENT}
 
 
 def test_injection_requires_room_for_all_missing_members():

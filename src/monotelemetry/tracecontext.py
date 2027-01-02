@@ -7,7 +7,7 @@ from ._core import Event, Sink, _Wrapper
 
 __all__ = ["TraceIdSink"]
 
-_PARENT = re.compile(r"[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(?:-[!-~]+)?")
+_PARENT = re.compile(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}")
 _STATE_KEY = re.compile(
     r"[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13}"
 )
@@ -71,15 +71,7 @@ def _parse(parents: list[str], states: list[str]) -> tuple[str, str] | None:
     if len(parents) != 1:
         return None
     parent = parents[0]
-    if (
-        len(parent) > 512
-        or "," in parent
-        or not _PARENT.fullmatch(parent)
-        or parent.startswith("ff")
-        or (parent.startswith("00") and len(parent) != 55)
-        or parent[3:35] == "0" * 32
-        or parent[36:52] == "0" * 16
-    ):
+    if not _PARENT.fullmatch(parent) or parent[3:35] == "0" * 32 or parent[36:52] == "0" * 16:
         return None
     state = ",".join(states)
     return (parent, state if _valid_state(state) else "")

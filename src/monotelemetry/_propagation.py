@@ -141,6 +141,8 @@ def receive(
 ) -> AbstractContextManager[None]:
     """Bind incoming fields for the block, preserving local values and restoring them on exit.
 
+    With trace forwarding enabled, only a valid version 00 traceparent carries trace state.
+
     >>> import monotelemetry as mtel
     >>> with mtel.receive({"baggage": "file_id=F42"}):
     ...     mtel.context()
