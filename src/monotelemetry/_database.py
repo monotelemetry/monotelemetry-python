@@ -3,12 +3,13 @@ import re
 from collections import deque
 from collections.abc import Callable
 from importlib.resources import files
-from threading import Condition, Thread
+from threading import Condition, Thread, current_thread
 
 from ._core import Event, _delivering, _Isolate, _warn
 from ._json import _encode_event
 
 _BATCH_SIZE = 256
+_SLOW_WRITE_SECONDS = 30
 DEFAULT_QUEUE_SIZE = 8192
 DEFAULT_BUFFER_BYTES = 16 * 1024 * 1024
 
@@ -140,31 +141,46 @@ class BatchSink:
                 self._finished += count
                 self._condition.notify_all()
 
-    def flush(self, timeout_millis: int = 30000) -> None:
-        """Wait for queued writes up to timeout_millis, leaving the sink open.
+    def flush(self, timeout_millis: int | None = None) -> None:
+        """Wait for writes queued before this call, leaving the sink open.
+
+        By default, warn after 30 seconds and keep waiting. An explicit timeout
+        stops the wait and reports a warning without cancelling writes.
 
         >>> def checkpoint(sink):
         ...     sink.flush(timeout_millis=5000)
         """
+        if current_thread() is self._worker:
+            _warn(f"{type(self).__name__} cannot flush from its own worker")
+            return
         with self._condition:
             target = self._flush_to = self._submitted
             self._condition.notify_all()
-            finished = self._condition.wait_for(
-                lambda: self._finished >= target, timeout=timeout_millis / 1000
-            )
-        if not finished:
+            timeout = _SLOW_WRITE_SECONDS if timeout_millis is None else timeout_millis / 1000
+            if self._condition.wait_for(lambda: self._finished >= target, timeout=timeout):
+                return
+        if timeout_millis is not None:
             _warn(f"{type(self).__name__} timed out waiting for pending writes")
+            return
+        _warn(f"{type(self).__name__} still waiting for pending writes after 30 seconds")
+        with self._condition:
+            self._condition.wait_for(lambda: self._finished >= target)
 
     def _stop(self) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
-        self._worker.join(timeout=30)
+        if current_thread() is self._worker:
+            return
+        self._worker.join(timeout=_SLOW_WRITE_SECONDS)
         if self._worker.is_alive():
-            _warn(f"{type(self).__name__} timed out waiting for pending writes")
+            _warn(f"{type(self).__name__} still waiting for pending writes after 30 seconds")
+            self._worker.join()
 
     def close(self) -> None:
-        """Stop accepting events and wait up to 30 seconds for pending writes. Close the client separately.
+        """Stop accepting events and wait for the writer to finish. Close the client separately.
+
+        If the wait reaches 30 seconds, the sink warns and keeps waiting.
 
         >>> def finish(sink):
         ...     sink.close()

@@ -29,7 +29,10 @@ class DuckDBSink(BatchSink):
     ):
         """Use a DuckDB connection and table name. Queue limits must be positive.
 
-        Set auto_create_table=True to create a missing table during setup.
+        Set auto_create_table=True to create a missing table at setup. Existing
+        tables keep their definitions. With the default False, a missing table
+        can cause the first write to fail. For new files, set DuckDB's
+        storage_compatibility_version to v1.5.0 or later for VARIANT columns.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.duckdb import DuckDBSink

@@ -27,7 +27,9 @@ class ScopeDBSink(BatchSink):
     ):
         """Use a pyscopedb client and table name. Queue limits must be positive.
 
-        Set auto_create_table=True to create a missing table using pyscopedb Table.catalog().
+        Set auto_create_table=True to create a missing table at setup. Existing
+        tables keep their definitions. With the default False, a missing table
+        can cause the first write to fail.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.scopedb import ScopeDBSink

@@ -27,7 +27,9 @@ class BigQuerySink(BatchSink):
     ):
         """Use a BigQuery client and project.dataset.table name. Queue limits must be positive.
 
-        Set auto_create_table=True to create a missing table during setup.
+        Set auto_create_table=True to create a missing table at setup. Existing
+        tables keep their definitions. With the default False, a missing table
+        can cause the first write to fail.
 
         >>> import monotelemetry as mtel
         >>> from monotelemetry.bigquery import BigQuerySink

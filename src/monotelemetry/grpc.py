@@ -36,8 +36,10 @@ class _Protocols:
     def __init__(self, *, baggage: bool = True, trace_context: bool = True):
         """Choose which headers to handle. Both protocols default to enabled.
 
-        >>> from monotelemetry.grpc import ServerInterceptor
+        >>> from monotelemetry.grpc import AsyncServerInterceptor, ClientInterceptor, ServerInterceptor
         >>> server = ServerInterceptor(trace_context=False)
+        >>> async_server = AsyncServerInterceptor(trace_context=False)
+        >>> client = ClientInterceptor(trace_context=False)
         """
         self._options = {"baggage": baggage, "trace_context": trace_context}
 

@@ -62,7 +62,7 @@ Run `python main.py` again. Both events should still carry `project_id="P7"` and
 
 Pass a sink to `mtel.init` at startup. `TerminalSink` writes a summary to standard error. Use `mtel.JSONSink()` for [JSON Lines](https://monotelemetry.io/docs/sdk/python#json-lines) on standard output.
 
-To store events, [install the database extra and create the table](https://monotelemetry.io/docs/sdk/python#database-sinks).
+To store events, choose a [database sink](https://monotelemetry.io/docs/sdk/python#database-sinks). To create a missing table at startup, pass `auto_create_table=True` to its constructor.
 
 The `with mtel.init(...)` block drains pending writes on exit. In a service, keep the returned emitter and call `app.close()` after active tasks finish and before closing the database client. Use `app.flush()` when more events will follow. Delivery failures go to standard error.
 

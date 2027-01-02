@@ -150,6 +150,9 @@ def mount_requests(
 ) -> None:
     """Enable context propagation on a requests session for one trusted origin.
 
+    A cross-origin redirect removes baggage, traceparent and tracestate
+    for the rest of the chain, even if it returns to the original origin.
+
     >>> import requests
     >>> from monotelemetry.http import mount_requests
     >>> with requests.Session() as session:

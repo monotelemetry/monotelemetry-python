@@ -424,6 +424,8 @@ class Emitter(AbstractContextManager["Emitter"]):
     def flush(self) -> None:
         """Ask the sinks to finish pending writes and keep recording.
 
+        Database sinks warn after 30 seconds and keep waiting.
+
         >>> import monotelemetry as mtel
         >>> events = []
         >>> with mtel.Emitter(sink=events.append) as app:
@@ -439,6 +441,8 @@ class Emitter(AbstractContextManager["Emitter"]):
 
     def close(self) -> None:
         """Drain outputs and close those not shared by another emitter. Closing the default releases it.
+
+        Database sinks wait for pending writes even if the wait exceeds 30 seconds.
 
         >>> import monotelemetry as mtel
         >>> events = []
