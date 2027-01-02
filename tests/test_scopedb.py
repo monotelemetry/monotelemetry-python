@@ -95,7 +95,7 @@ def test_scopedb_reports_refused_and_unconfirmed_writes_without_retrying(capfd, 
 
 
 def test_scopedb_slow_server_and_bounded_queue(capfd, caplog):
-    for capacity in (3, 2048):
+    for capacity in (1, 3, 2048):
         exercise_bounded_queue(capacity)
     message = capfd.readouterr().err
     assert message.count("timed out waiting for pending writes") == 1
@@ -127,7 +127,7 @@ def exercise_bounded_queue(capacity):
             finally:
                 release.set()
             app.flush()
-            assert received == list(range(capacity + 1))
+            assert received == list(range(capacity))
             mtel.event("recovered", index=capacity + 2)
             app.flush()
             assert received[-1] == capacity + 2

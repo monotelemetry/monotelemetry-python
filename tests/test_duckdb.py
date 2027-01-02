@@ -174,7 +174,10 @@ def test_invalid_events_report_a_reason_without_body_data(capfd, caplog):
         assert not caplog.records
         app.event("comment.posted", value=1, score=float("nan"))
         app.close()
-        assert db.execute("SELECT body FROM events").fetchall() == [({"value": 1, "score": None},)]
+        assert db.execute("SELECT body FROM events ORDER BY time").fetchall() == [
+            ({"value": None, "text": "private data"},),
+            ({"value": 1, "score": None},),
+        ]
 
 
 def test_emitter_exit_reports_filter_failure_and_finishes_other_sinks(capfd):

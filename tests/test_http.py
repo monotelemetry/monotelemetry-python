@@ -319,6 +319,25 @@ def collect_logs(resources=None):
         yield records, sink
 
 
+def test_otlp_keeps_siblings_of_invalid_attributes(capfd):
+    class Broken:
+        def __str__(self):
+            raise RuntimeError("private value")
+
+    details = {}
+    details["recursive"] = details
+    with collect_logs() as (records, _):
+        mtel.event("saved", ok=True, details=details, label=Broken())
+    assert len(records) == 1
+    attrs = {item.key: item.value for item in records[0].attributes}
+    body = group_fields(attrs, "body")
+    assert body["ok"].bool_value
+    assert body["details"].WhichOneof("value") is None
+    assert body["label"].WhichOneof("value") is None
+    message = capfd.readouterr().err
+    assert "OpenTelemetrySink" in message and "private value" not in message
+
+
 def test_otlp_uses_recorded_ids_before_the_active_span():
     valid = SpanContext(
         trace_id=0x0123456789ABCDEF0123456789ABCDEF,

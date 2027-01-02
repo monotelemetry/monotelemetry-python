@@ -60,15 +60,19 @@ _RESOURCE_KEYS = {
 }
 
 
-def _field(value: object) -> AnyValue:
+def _field(value: object, parents: tuple[int, ...] = ()) -> AnyValue:
     if isinstance(value, int) and not -(2**63) <= value < 2**63:
         return str(value)
-    if isinstance(value, Mapping):
-        return {str(k): _field(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_field(v) for v in value]
     if value is None or isinstance(value, (str, int, float, bytes)):
         return value
+    if id(value) in parents:
+        raise ValueError("Circular reference detected")
+    if isinstance(value, Mapping):
+        path = (*parents, id(value))
+        return {str(k): _field(v, path) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        path = (*parents, id(value))
+        return [_field(v, path) for v in value]
     return str(value)
 
 
@@ -233,6 +237,15 @@ def _encode(event: Event, resource: Resource | None):
         for key, value in values.items():
             attrs.setdefault(f"{group}.{key}", value)
     nanos = int(timestamp.timestamp()) * 1_000_000_000 + int(fraction[:9].ljust(9, "0"))
+    attributes: dict[str, AnyValue] = {}
+    for key, value in attrs.items():
+        try:
+            attributes[key] = _field(value)
+        except Exception as error:
+            if isinstance(error, RecursionError):
+                raise
+            _warn("OpenTelemetrySink could not encode a field, using null")
+            attributes[key] = None
     record = LogRecord(
         context=context,
         timestamp=nanos,
@@ -241,7 +254,7 @@ def _encode(event: Event, resource: Resource | None):
         severity_number=severity,
         severity_text=text,
         body=content,
-        attributes={key: _field(value) for key, value in attrs.items()},
+        attributes=attributes,
     )
     limits = LogRecordLimits(max_log_record_attributes=len(attrs))
     entry = ReadWriteLogRecord(record, resource, scope, limits)

@@ -53,7 +53,8 @@ class BatchSink:
                 _delivering.reset(token)
         self._max_buffered_bytes = max_buffered_bytes
         self._condition = Condition()
-        self._pending: deque[str] = deque(maxlen=max_queue_size)
+        self._pending: deque[str] = deque()
+        self._max_queue_size = max_queue_size
         self._batch_size = min(max_queue_size, _BATCH_SIZE)
         self._buffered = 0
         self._submitted = 0
@@ -88,7 +89,7 @@ class BatchSink:
         with self._condition:
             if self._closed:
                 reason = "the sink is closed"
-            elif len(self._pending) == self._pending.maxlen:
+            elif self._submitted - self._finished >= self._max_queue_size:
                 reason = "the queue is full (row limit)"
             elif self._buffered + size > self._max_buffered_bytes:
                 reason = "the queue is full (byte limit)"

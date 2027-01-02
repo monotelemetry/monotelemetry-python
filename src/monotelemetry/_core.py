@@ -270,7 +270,7 @@ class MapSink(_Wrapper):
         return self._map
 
     def _map(self, event: Event) -> None:
-        mapped = self._transform(event)
+        mapped = self._transform(deepcopy(event))
         target = _select(self._sink, mapped["name"])
         if target is not None:
             target(mapped)

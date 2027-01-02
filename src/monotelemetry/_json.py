@@ -43,7 +43,19 @@ def _encode_event(event: Event, sink: object) -> str | None:
             "source": event["source"],
             "context": event["context"],
         }
-        return _dumps(record)
+        try:
+            return _dumps(record)
+        except Exception as error:
+            if isinstance(error, RecursionError):
+                raise
+            for group in ("body", "source"):
+                fields = {}
+                for key, value in record[group].items():
+                    fields[key] = None
+                    with _Isolate(sink, "field JSON encoding failed"):
+                        fields[key] = json.loads(_dumps(value))
+                record[group] = fields
+            return _dumps(record)
     return None
 
 
